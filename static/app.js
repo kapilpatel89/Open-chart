@@ -225,8 +225,8 @@ class OpenChartApp {
             this.hideContextMenu();
         });
 
-        // Quick Indicator Checkboxes (All 9 Overlays & Sub-Panes)
-        ['ind-ema9', 'ind-ema21', 'ind-ema50', 'ind-ema200', 'ind-vwap', 'ind-bb', 'ind-supertrend', 'ind-rsi', 'ind-macd'].forEach(id => {
+        // Quick Indicator Checkboxes (All Overlays & Sub-Panes including Super trend buy sell)
+        ['ind-ema9', 'ind-ema21', 'ind-ema50', 'ind-ema200', 'ind-vwap', 'ind-bb', 'ind-supertrend', 'ind-supertrend-bs', 'ind-rsi', 'ind-macd'].forEach(id => {
             const el = document.getElementById(id);
             if (el) el.addEventListener('change', () => this.applyQuickIndicators());
         });
@@ -547,7 +547,7 @@ class OpenChartApp {
         if (!hasCache) {
             // Immediate zero-latency fallback candles accurately calibrated to this coin's price level
             const fallback = this.generateFallbackCandles(this.currentPair);
-            this.chart.setCandles(fallback, true, normInterval, cleanSym);
+            this.chart.setCandles(fallback, true, normInterval, cleanSym, true);
             this.updateTickerHeader();
         }
 
@@ -734,6 +734,8 @@ class OpenChartApp {
             { symbol: "BTC_USDT", name: "BTC / USDT", last_price: "62000.00", change_24h: 1.25, volume: 145000 },
             { symbol: "ETH_USDT", name: "ETH / USDT", last_price: "2450.00", change_24h: -0.85, volume: 98000 },
             { symbol: "SOL_USDT", name: "SOL / USDT", last_price: "155.00", change_24h: 3.40, volume: 76000 },
+            { symbol: "XAUT_USDT", name: "XAUT / USDT", last_price: "3603.10", change_24h: -0.50, volume: 12000000 },
+            { symbol: "PAXG_USDT", name: "PAXG / USDT", last_price: "3602.86", change_24h: -0.50, volume: 11800000 },
             { symbol: "JCT_USDT", name: "JCT / USDT", last_price: "0.001582", change_24h: 3.20, volume: 112000000 },
             { symbol: "XRP_USDT", name: "XRP / USDT", last_price: "0.58", change_24h: 0.40, volume: 54000 },
             { symbol: "DOGE_USDT", name: "DOGE / USDT", last_price: "0.14", change_24h: 5.10, volume: 42000 },
@@ -811,44 +813,53 @@ class OpenChartApp {
             this.populateCoinDropdown(defaultMarkets);
         }
 
-        // 2. Fetch ALL 600+ coins: CoinDCX backend (/api/markets) + Binance + Bybit + Relay fallback
+        // 2. Fetch ALL 600+ coins in parallel: CoinDCX backend + CoinDCX relay + Binance + Bybit + Bitget
         const mergedMap = new Map();
-        const addMarketItem = (sym, name, price, chg, vol) => {
+        const addMarketItem = (sym, name, price, chg, vol, priority = 0) => {
             const base = this.cleanSymbol(sym);
             if (!base || !(price > 0)) return;
             const key = base;
             const existing = mergedMap.get(key);
-            if (!existing || vol > existing.volume) {
+            if (!existing || priority > existing._prio || (priority === existing._prio && vol > existing.volume)) {
                 mergedMap.set(key, {
                     symbol: sym.startsWith('B-') ? sym : `${base}_USDT`,
                     name: name || `${base} / USDT`,
-                    last_price: price >= 1 ? price.toFixed(2) : (price >= 0.01 ? price.toFixed(4) : price.toFixed(6)),
+                    last_price: price >= 100 ? price.toFixed(2) : (price >= 1 ? price.toFixed(4) : (price >= 0.01 ? price.toFixed(4) : price.toFixed(8))),
                     change_24h: isFinite(chg) ? parseFloat(chg.toFixed(2)) : 0,
-                    volume: isFinite(vol) ? vol : 0
+                    volume: isFinite(vol) ? vol : 0,
+                    _prio: priority
                 });
             }
         };
 
-        // 2a & 2b. Fetch CoinDCX Backend (/api/markets -> 617 coins) & Binance CORS in parallel
+        const relayUrl = (document.getElementById('kotak-relay-url')?.value || localStorage.getItem('kotak_relay_url') || 'https://trade.ravikantadoor.in/simple/kotak_relay.php').trim();
+
         await Promise.allSettled([
             (async () => {
                 try {
                     const cCtrl = new AbortController();
-                    const cTm = setTimeout(() => cCtrl.abort(), 3000);
+                    const cTm = setTimeout(() => cCtrl.abort(), 2200);
                     const cResp = await fetch('/api/markets', { signal: cCtrl.signal });
                     clearTimeout(cTm);
                     if (cResp.ok) {
                         const cList = await cResp.json();
-                        if (Array.isArray(cList)) {
-                            cList.forEach(t => addMarketItem(t.symbol, t.name, parseFloat(t.last_price), parseFloat(t.change_24h), parseFloat(t.volume)));
+                        if (Array.isArray(cList) && cList.length) {
+                            this.backendAvailable = true;
+                            cList.forEach(t => addMarketItem(t.symbol, t.name, parseFloat(t.last_price), parseFloat(t.change_24h), parseFloat(t.volume), 3));
                         }
+                    } else {
+                        this.backendAvailable = false;
+                        this._backendLastCheck = Date.now();
                     }
-                } catch (e) {}
+                } catch (e) {
+                    this.backendAvailable = false;
+                    this._backendLastCheck = Date.now();
+                }
             })(),
             (async () => {
                 try {
                     const bCtrl = new AbortController();
-                    const bTm = setTimeout(() => bCtrl.abort(), 3500);
+                    const bTm = setTimeout(() => bCtrl.abort(), 3000);
                     const bResp = await fetch('https://api.binance.com/api/v3/ticker/24hr', { signal: bCtrl.signal });
                     clearTimeout(bTm);
                     if (bResp.ok) {
@@ -858,52 +869,66 @@ class OpenChartApp {
                                 .filter(t => t.symbol.endsWith('USDT') && !t.symbol.includes('UP') && !t.symbol.includes('DOWN'))
                                 .forEach(t => {
                                     const base = t.symbol.replace('USDT', '');
-                                    addMarketItem(`${base}_USDT`, `${base} / USDT`, parseFloat(t.lastPrice), parseFloat(t.priceChangePercent), parseFloat(t.quoteVolume));
+                                    addMarketItem(`${base}_USDT`, `${base} / USDT`, parseFloat(t.lastPrice), parseFloat(t.priceChangePercent), parseFloat(t.quoteVolume), 1);
                                 });
                         }
                     }
                 } catch (e) {}
-            })()
-        ]);
-
-        // 2c. Secondary Fallbacks (cPanel CoinDCX Proxy + Bybit CORS Spot API) if < 100 coins
-        if (mergedMap.size < 100) {
-            const relayUrl = (document.getElementById('kotak-relay-url')?.value || localStorage.getItem('kotak_relay_url') || 'https://trade.ravikantadoor.in/simple/kotak_relay.php').trim();
-            await Promise.allSettled([
-                (async () => {
-                    if (!relayUrl) return;
-                    try {
-                        const sep = relayUrl.includes('?') ? '&' : '?';
-                        const rCtrl = new AbortController();
-                        const rTm = setTimeout(() => rCtrl.abort(), 3500);
-                        const rResp = await fetch(`${relayUrl}${sep}action=coindcx_markets`, { signal: rCtrl.signal });
-                        clearTimeout(rTm);
-                        if (rResp.ok) {
-                            const rData = await rResp.json();
-                            if (rData && Array.isArray(rData.markets)) {
-                                rData.markets.forEach(t => addMarketItem(t.symbol, t.name, parseFloat(t.last_price), parseFloat(t.change_24h), parseFloat(t.volume)));
-                            }
+            })(),
+            (async () => {
+                if (!relayUrl) return;
+                try {
+                    const sep = relayUrl.includes('?') ? '&' : '?';
+                    const rCtrl = new AbortController();
+                    const rTm = setTimeout(() => rCtrl.abort(), 3200);
+                    const rResp = await fetch(`${relayUrl}${sep}action=coindcx_markets`, { signal: rCtrl.signal });
+                    clearTimeout(rTm);
+                    if (rResp.ok) {
+                        const rData = await rResp.json();
+                        if (rData && Array.isArray(rData.markets)) {
+                            rData.markets.forEach(t => addMarketItem(t.symbol, t.name, parseFloat(t.last_price), parseFloat(t.change_24h), parseFloat(t.volume), 2));
                         }
-                    } catch (e) {}
-                })(),
-                (async () => {
-                    try {
-                        const byCtrl = new AbortController();
-                        const byTm = setTimeout(() => byCtrl.abort(), 3500);
-                        const byResp = await fetch('https://api.bybit.com/v5/market/tickers?category=spot', { signal: byCtrl.signal });
-                        clearTimeout(byTm);
-                        if (byResp.ok) {
-                            const byData = await byResp.json();
+                    }
+                } catch (e) {}
+            })(),
+            (async () => {
+                try {
+                    const byCtrl = new AbortController();
+                    const byTm = setTimeout(() => byCtrl.abort(), 3000);
+                    const [spotR, linR] = await Promise.allSettled([
+                        fetch('https://api.bybit.com/v5/market/tickers?category=spot', { signal: byCtrl.signal }),
+                        fetch('https://api.bybit.com/v5/market/tickers?category=linear', { signal: byCtrl.signal })
+                    ]);
+                    clearTimeout(byTm);
+                    for (const res of [spotR, linR]) {
+                        if (res.status === 'fulfilled' && res.value.ok) {
+                            const byData = await res.value.json();
                             const list = byData?.result?.list || [];
                             list.filter(t => t.symbol && t.symbol.endsWith('USDT')).forEach(t => {
                                 const base = t.symbol.replace('USDT', '');
-                                addMarketItem(`${base}_USDT`, `${base} / USDT`, parseFloat(t.lastPrice), parseFloat(t.price24hPcnt || 0) * 100, parseFloat(t.turnover24h || 0));
+                                addMarketItem(`${base}_USDT`, `${base} / USDT`, parseFloat(t.lastPrice), parseFloat(t.price24hPcnt || 0) * 100, parseFloat(t.turnover24h || 0), 1);
                             });
                         }
-                    } catch (e) {}
-                })()
-            ]);
-        }
+                    }
+                } catch (e) {}
+            })(),
+            (async () => {
+                try {
+                    const bgCtrl = new AbortController();
+                    const bgTm = setTimeout(() => bgCtrl.abort(), 3000);
+                    const bgResp = await fetch('https://api.bitget.com/api/v2/spot/market/tickers', { signal: bgCtrl.signal });
+                    clearTimeout(bgTm);
+                    if (bgResp.ok) {
+                        const bgData = await bgResp.json();
+                        const list = bgData?.data || [];
+                        list.filter(t => t.symbol && t.symbol.endsWith('USDT')).forEach(t => {
+                            const base = t.symbol.replace('USDT', '');
+                            addMarketItem(`${base}_USDT`, `${base} / USDT`, parseFloat(t.lastPr), parseFloat(t.change24h || 0) * 100, parseFloat(t.quoteVolume || 0), 1);
+                        });
+                    }
+                } catch (e) {}
+            })()
+        ]);
 
         // 2d. Ensure JCT / USDT is always present
         if (!mergedMap.has('JCT')) {
@@ -2281,35 +2306,43 @@ class OpenChartApp {
         });
 
         const cacheKey = `${this.currentPair}_${normInterval}`;
+        let hadCache = false;
+        let cachedLastClose = null;
+        let cachedLen = 0;
 
         // 2. Instant Cache Switch (0ms Immediate Chart Load)
         if (this.candleCache && this.candleCache.has(cacheKey)) {
             const cachedCandles = this.candleCache.get(cacheKey);
-            this.chart.setCandles(cachedCandles, true, normInterval, this.cleanSymbol(this.currentPair));
-            this.updateTickerHeader();
-            this.recalculateTpSlPreviews();
-            this.applyQuickIndicators();
-            if (this.pineIDE) {
-                if (typeof this.pineIDE.executeAllActiveIndicators === 'function') {
-                    this.pineIDE.executeAllActiveIndicators(this.currentPair, this.currentInterval);
-                } else {
-                    this.pineIDE.executeScript(this.currentPair, this.currentInterval);
+            if (cachedCandles && cachedCandles.length) {
+                hadCache = true;
+                cachedLen = cachedCandles.length;
+                cachedLastClose = cachedCandles[cachedCandles.length - 1]?.close;
+                this.chart.setCandles(cachedCandles, true, normInterval, this.cleanSymbol(this.currentPair));
+                this.updateTickerHeader();
+                this.recalculateTpSlPreviews();
+                this.applyQuickIndicators();
+                this.renderPaneTrendBar(0);
+                if (this.pineIDE && this.pineIDE.activeIndicators && this.pineIDE.activeIndicators.length) {
+                    if (typeof this.pineIDE.executeAllActiveIndicators === 'function') {
+                        this.pineIDE.executeAllActiveIndicators(this.currentPair, this.currentInterval);
+                    }
                 }
             }
         }
 
-        // 3. Fetch fresh update from Binance / CoinDCX API
-        await this.loadCandles(true);
+        // 3. Fetch fresh update (aborts any prior stale timeframe request cleanly)
+        const updatedCandles = await this.loadCandles(!hadCache);
 
-        // 4. Re-run all active Pine Script indicators with fresh data for this timeframe
-        if (this.pineIDE) {
-            if (typeof this.pineIDE.executeAllActiveIndicators === 'function') {
-                this.pineIDE.executeAllActiveIndicators(this.currentPair, this.currentInterval);
-            } else {
-                this.pineIDE.executeScript(this.currentPair, this.currentInterval);
+        // 4. Only re-run Pine indicators if cache didn't already match fresh candles
+        if (updatedCandles && updatedCandles.length) {
+            const newClose = updatedCandles[updatedCandles.length - 1]?.close;
+            const changed = !hadCache || updatedCandles.length !== cachedLen || newClose !== cachedLastClose;
+            if (changed && this.pineIDE && this.pineIDE.activeIndicators && this.pineIDE.activeIndicators.length) {
+                if (typeof this.pineIDE.executeAllActiveIndicators === 'function') {
+                    this.pineIDE.executeAllActiveIndicators(this.currentPair, this.currentInterval);
+                }
             }
         }
-        this.renderPaneTrendBar(0);
     }
 
     calculateMultiTimeframeTrends(candles, baseTf = '1h') {
@@ -2518,6 +2551,9 @@ class OpenChartApp {
             'BTC': 62000.0,
             'ETH': 2450.0,
             'SOL': 155.0,
+            'XAUT': 3603.10,
+            'PAXG': 3602.86,
+            'GOLD': 3603.10,
             'BNB': 575.0,
             'XRP': 0.58,
             'DOGE': 0.14,
@@ -2662,134 +2698,211 @@ class OpenChartApp {
         return rawCandles;
     }
 
+    _isBackendUsable() {
+        if (this.backendAvailable === true) return true;
+        if (this.backendAvailable === false) {
+            if (this._backendLastCheck && (Date.now() - this._backendLastCheck) < 60000) return false;
+        }
+        return true;
+    }
+
+    async fetchCryptoCandlesFast(cleanBase, interval, limit = 250, externalSignal = null) {
+        const sym = `${cleanBase}USDT`;
+        const iv = (interval || '1h').toLowerCase();
+        const bybitMap = { '1m': '1', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '4h': '240', '1d': 'D' };
+        const bybitIv = bybitMap[iv] || '60';
+        const bitgetMap = { '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1h': '1h', '4h': '4h', '1d': '1day' };
+        const bitgetGran = bitgetMap[iv] || '1h';
+
+        const makeReq = async (fn) => {
+            const ctrl = new AbortController();
+            const onAbort = () => ctrl.abort();
+            if (externalSignal) {
+                if (externalSignal.aborted) throw new Error('aborted');
+                externalSignal.addEventListener('abort', onAbort, { once: true });
+            }
+            const tm = setTimeout(() => ctrl.abort(), 2400);
+            try {
+                return await fn(ctrl.signal);
+            } finally {
+                clearTimeout(tm);
+                if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+            }
+        };
+
+        const sources = [
+            // Binance Spot
+            () => makeReq(async (sig) => {
+                const r = await fetch(`https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${iv}&limit=${limit}`, { signal: sig });
+                if (!r.ok) throw new Error('binance');
+                const raw = await r.json();
+                if (!Array.isArray(raw) || !raw.length) throw new Error('empty');
+                return raw.map(k => ({ time: +k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5] }));
+            }),
+            // Bitget Spot (supports XAUT, Gold, and CoinDCX altcoins with open CORS)
+            () => makeReq(async (sig) => {
+                const r = await fetch(`https://api.bitget.com/api/v2/spot/market/candles?symbol=${sym}&granularity=${bitgetGran}&limit=${Math.min(200, limit)}`, { signal: sig });
+                if (!r.ok) throw new Error('bitget');
+                const j = await r.json();
+                const list = j?.data;
+                if (!Array.isArray(list) || !list.length) throw new Error('empty');
+                return list.map(k => ({ time: +k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +(k[5] || 0) }))
+                    .sort((a, b) => a.time - b.time);
+            }),
+            // Bybit Spot
+            () => makeReq(async (sig) => {
+                const r = await fetch(`https://api.bybit.com/v5/market/kline?category=spot&symbol=${sym}&interval=${bybitIv}&limit=${Math.min(200, limit)}`, { signal: sig });
+                if (!r.ok) throw new Error('bybit-spot');
+                const j = await r.json();
+                const list = j?.result?.list;
+                if (!Array.isArray(list) || !list.length) throw new Error('empty');
+                return list.slice().reverse().map(k => ({ time: +k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +(k[5] || 0) }));
+            }),
+            // Bybit Linear (supports XAUTUSDT & Gold/FX perps with open CORS)
+            () => makeReq(async (sig) => {
+                const r = await fetch(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${sym}&interval=${bybitIv}&limit=${Math.min(200, limit)}`, { signal: sig });
+                if (!r.ok) throw new Error('bybit-lin');
+                const j = await r.json();
+                const list = j?.result?.list;
+                if (!Array.isArray(list) || !list.length) throw new Error('empty');
+                return list.slice().reverse().map(k => ({ time: +k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +(k[5] || 0) }));
+            })
+        ];
+
+        try {
+            return await Promise.any(sources.map(fn => fn()));
+        } catch (e) {
+            return null;
+        }
+    }
+
+    prefetchAdjacentTimeframes(pair, activeIv) {
+        if (!pair) return;
+        const clean = this.cleanSymbol(pair);
+        const adj = ['1m', '5m', '15m', '1h'].filter(t => t !== (activeIv || '1h').toLowerCase());
+        if (this._prefetchTimer) clearTimeout(this._prefetchTimer);
+        this._prefetchTimer = setTimeout(async () => {
+            for (const tf of adj) {
+                if (this.cleanSymbol(this.currentPair) !== clean) return;
+                const ck = `${pair}_${tf}`;
+                if (this.candleCache && this.candleCache.has(ck)) continue;
+                let data = null;
+                if (this._isBackendUsable()) {
+                    try {
+                        const c = new AbortController();
+                        const tm = setTimeout(() => c.abort(), 1800);
+                        const r = await fetch(`/api/candles?pair=${encodeURIComponent(pair)}&interval=${tf}&limit=250`, { signal: c.signal });
+                        clearTimeout(tm);
+                        if (r.ok) {
+                            const d = await r.json();
+                            if (Array.isArray(d) && d.length) data = d;
+                        }
+                    } catch (e) {}
+                }
+                if ((!data || !data.length) && this.marketMode !== 'ind') {
+                    data = await this.fetchCryptoCandlesFast(clean, tf, 250);
+                } else if ((!data || !data.length) && this.marketMode === 'ind') {
+                    data = await this.fetchIndianRelayCandles(clean, tf);
+                }
+                if (data && data.length && this.cleanSymbol(this.currentPair) === clean) {
+                    if (!this.candleCache) this.candleCache = new Map();
+                    this.candleCache.set(ck, data);
+                }
+            }
+        }, 450);
+    }
+
     async loadCandles(forceReset = true) {
         try {
-            const cacheKey = `${this.currentPair}_${this.currentInterval}`;
+            this._candleLoadSeq = (this._candleLoadSeq || 0) + 1;
+            const mySeq = this._candleLoadSeq;
+            if (this._activeCandleAbort) {
+                try { this._activeCandleAbort.abort(); } catch (e) {}
+            }
+            this._activeCandleAbort = new AbortController();
+            const reqSignal = this._activeCandleAbort.signal;
+
+            const reqPair = this.currentPair;
+            const reqInterval = this.currentInterval;
+            const cleanBase = this.cleanSymbol(reqPair);
+            const cacheKey = `${reqPair}_${reqInterval}`;
             let candles = null;
+            let isFallback = false;
 
-            // 1. Try local backend first with fast AbortController timeout (3.0s)
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 3000);
-                const url = `/api/candles?pair=${encodeURIComponent(this.currentPair)}&interval=${this.currentInterval}&limit=250`;
-                const resp = await fetch(url, { signal: controller.signal });
-                clearTimeout(timeoutId);
-                if (resp.ok) {
-                    const data = await resp.json();
-                    if (Array.isArray(data) && data.length) {
-                        candles = data;
-                    }
-                }
-            } catch (err) {}
-
-            // 2. Standalone / GitHub Pages Fallback: Direct Binance Open CORS API (Crypto only)
-            if ((!candles || !candles.length) && this.marketMode !== 'ind') {
-                const cleanSym = this.getCleanSymbol() + 'USDT';
-                const bUrl = `https://api.binance.com/api/v3/klines?symbol=${cleanSym}&interval=${this.currentInterval}&limit=250`;
+            // 1. Try local backend only if not known offline (avoids 3s delay on static GitHub Pages)
+            if (this._isBackendUsable()) {
                 try {
-                    const bController = new AbortController();
-                    const bTimeout = setTimeout(() => bController.abort(), 3000);
-                    const bResp = await fetch(bUrl, { signal: bController.signal });
-                    clearTimeout(bTimeout);
-                    if (bResp.ok) {
-                        const raw = await bResp.json();
-                        if (Array.isArray(raw) && raw.length) {
-                            candles = raw.map(k => ({
-                                time: k[0],
-                                open: parseFloat(k[1]),
-                                high: parseFloat(k[2]),
-                                low: parseFloat(k[3]),
-                                close: parseFloat(k[4]),
-                                volume: parseFloat(k[5])
-                            }));
+                    const controller = new AbortController();
+                    const onExt = () => controller.abort();
+                    reqSignal.addEventListener('abort', onExt, { once: true });
+                    const timeoutId = setTimeout(() => controller.abort(), 2200);
+                    const url = `/api/candles?pair=${encodeURIComponent(reqPair)}&interval=${reqInterval}&limit=250`;
+                    const resp = await fetch(url, { signal: controller.signal });
+                    clearTimeout(timeoutId);
+                    reqSignal.removeEventListener('abort', onExt);
+                    if (resp.ok) {
+                        this.backendAvailable = true;
+                        const data = await resp.json();
+                        if (Array.isArray(data) && data.length) {
+                            candles = data;
                         }
+                    } else if (resp.status === 404) {
+                        this.backendAvailable = false;
+                        this._backendLastCheck = Date.now();
                     }
-                } catch (bErr) {
-                    console.warn("Direct Binance fallback failed:", bErr);
+                } catch (err) {
+                    if (!reqSignal.aborted) {
+                        this.backendAvailable = false;
+                        this._backendLastCheck = Date.now();
+                    }
                 }
             }
 
-            // 2b. Secondary Fallback: Direct MEXC Open CORS API (Crypto only)
+            if (mySeq !== this._candleLoadSeq || reqSignal.aborted) return null;
+
+            // 2. Standalone / GitHub Pages Parallel Exchange Race (Binance Spot + Bitget Spot + Bybit Spot/Linear)
             if ((!candles || !candles.length) && this.marketMode !== 'ind') {
-                const cleanSym = this.getCleanSymbol() + 'USDT';
-                const mexcInterval = this.currentInterval === '1h' ? '60m' : (this.currentInterval === '4h' ? '4h' : (this.currentInterval === '1d' ? '1d' : this.currentInterval));
-                const mUrl = `https://api.mexc.com/api/v3/klines?symbol=${cleanSym}&interval=${mexcInterval}&limit=160`;
-                try {
-                    const mController = new AbortController();
-                    const mTimeout = setTimeout(() => mController.abort(), 3000);
-                    const mResp = await fetch(mUrl, { signal: mController.signal });
-                    clearTimeout(mTimeout);
-                    if (mResp.ok) {
-                        const raw = await mResp.json();
-                        if (Array.isArray(raw) && raw.length) {
-                            candles = raw.map(k => ({
-                                time: k[0],
-                                open: parseFloat(k[1]),
-                                high: parseFloat(k[2]),
-                                low: parseFloat(k[3]),
-                                close: parseFloat(k[4]),
-                                volume: parseFloat(k[5])
-                            }));
-                        }
-                    }
-                } catch (mErr) {
-                    console.warn("Direct MEXC fallback failed:", mErr);
-                }
+                candles = await this.fetchCryptoCandlesFast(cleanBase, reqInterval, 250, reqSignal);
             }
 
-            // 2b-ii. Tertiary Fallback: Direct Bybit Spot Open CORS API (covers CoinDCX-listed altcoins)
-            if ((!candles || !candles.length) && this.marketMode !== 'ind') {
-                const cleanSym = this.getCleanSymbol() + 'USDT';
-                const bybitMap = { '1m': '1', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '4h': '240', '1d': 'D' };
-                const bybitIv = bybitMap[(this.currentInterval || '15m').toLowerCase()] || '15';
-                try {
-                    const bbCtrl = new AbortController();
-                    const bbTm = setTimeout(() => bbCtrl.abort(), 3000);
-                    const bbResp = await fetch(`https://api.bybit.com/v5/market/kline?category=spot&symbol=${cleanSym}&interval=${bybitIv}&limit=200`, { signal: bbCtrl.signal });
-                    clearTimeout(bbTm);
-                    if (bbResp.ok) {
-                        const json = await bbResp.json();
-                        const list = json?.result?.list;
-                        if (Array.isArray(list) && list.length) {
-                            candles = list.slice().reverse().map(k => ({
-                                time: parseInt(k[0], 10),
-                                open: parseFloat(k[1]),
-                                high: parseFloat(k[2]),
-                                low: parseFloat(k[3]),
-                                close: parseFloat(k[4]),
-                                volume: parseFloat(k[5] || 0)
-                            }));
-                        }
-                    }
-                } catch (bbErr) {}
-            }
+            if (mySeq !== this._candleLoadSeq || reqSignal.aborted) return null;
 
             // 2c. Indian Market Standalone Relay Fallback (NSE & BSE real candles when GitHub Pages / server offline)
             if ((!candles || !candles.length) && this.marketMode === 'ind') {
-                candles = await this.fetchIndianRelayCandles(this.getCleanSymbol(), this.currentInterval);
+                candles = await this.fetchIndianRelayCandles(cleanBase, reqInterval);
             }
+
+            if (mySeq !== this._candleLoadSeq || reqSignal.aborted) return null;
 
             // 3. Fallback: Generate synthetic smooth candles if completely offline/blocked
             if (!candles || !candles.length) {
-                candles = this.generateFallbackCandles(this.currentPair);
+                candles = this.generateFallbackCandles(reqPair);
+                isFallback = true;
             }
 
             if (candles && candles.length) {
                 if (!this.candleCache) this.candleCache = new Map();
-                this.candleCache.set(cacheKey, candles);
+                if (!isFallback) {
+                    this.candleCache.set(cacheKey, candles);
+                    // Sync market list last_price to authentic latest candle close
+                    const lastC = candles[candles.length - 1]?.close;
+                    if (lastC > 0 && this.markets) {
+                        const m = this.markets.find(x => this.cleanSymbol(x.symbol) === cleanBase);
+                        if (m) m.last_price = lastC;
+                    }
+                }
 
-                // Sync live price map from authentic candle close
+                // Sync live price map from authentic candle close (Indian Mode)
                 if (this.marketMode === 'ind') {
-                    const cleanSym = this.getCleanSymbol();
                     const lastClose = candles[candles.length - 1]?.close;
                     if (lastClose > 0) {
                         if (!this.indianQuotesMap) this.indianQuotesMap = {};
-                        const prevClose = this.indianQuotesMap[cleanSym]?.prev_close
-                            || this.indianMarkets?.find(m => m.symbol === cleanSym)?.prev_close
+                        const prevClose = this.indianQuotesMap[cleanBase]?.prev_close
+                            || this.indianMarkets?.find(m => m.symbol === cleanBase)?.prev_close
                             || candles[0]?.open;
                         const chgPct = prevClose ? parseFloat((((lastClose - prevClose) / prevClose) * 100).toFixed(2)) : 0;
-                        this.indianQuotesMap[cleanSym] = {
-                            ...(this.indianQuotesMap[cleanSym] || {}),
+                        this.indianQuotesMap[cleanBase] = {
+                            ...(this.indianQuotesMap[cleanBase] || {}),
                             ltp: lastClose,
                             prev_close: prevClose,
                             change_pct: chgPct
@@ -2797,14 +2910,19 @@ class OpenChartApp {
                     }
                 }
 
-                this.chart.setCandles(candles, forceReset, this.currentInterval, this.cleanSymbol(this.currentPair));
+                this.chart.setCandles(candles, forceReset, reqInterval, cleanBase, isFallback);
                 this.updateTickerHeader();
                 this.recalculateTpSlPreviews();
                 this.applyQuickIndicators();
                 this.renderPaneTrendBar(0);
+                if (!isFallback) {
+                    this.prefetchAdjacentTimeframes(reqPair, reqInterval);
+                }
             }
+            return candles;
         } catch (e) {
-            console.error("Error loading candles:", e);
+            if (e?.name !== 'AbortError') console.error("Error loading candles:", e);
+            return null;
         }
     }
 
@@ -2976,6 +3094,98 @@ class OpenChartApp {
             });
         }
 
+        const quickSignals = [];
+
+        // Super trend buy sell (Pine v4 RMA ATR 10, 3 with Highlighter Fill & Buy/Sell Labels)
+        if (document.getElementById('ind-supertrend-bs')?.checked && closes.length >= 12) {
+            const periods = 10;
+            const multiplier = 3.0;
+            const n = closes.length;
+            const tr = new Array(n).fill(0);
+            for (let i = 0; i < n; i++) {
+                const prevClose = i > 0 ? closes[i - 1] : closes[i];
+                tr[i] = Math.max(highs[i] - lows[i], Math.abs(highs[i] - prevClose), Math.abs(lows[i] - prevClose));
+            }
+            const atrRma = new Array(n).fill(null);
+            let sumTr = 0;
+            for (let i = 0; i < periods; i++) sumTr += tr[i];
+            atrRma[periods - 1] = sumTr / periods;
+            for (let i = periods; i < n; i++) {
+                atrRma[i] = (atrRma[i - 1] * (periods - 1) + tr[i]) / periods;
+            }
+
+            const upArr = new Array(n).fill(null);
+            const dnArr = new Array(n).fill(null);
+            const trendArr = new Array(n).fill(1);
+            const stBuySellData = [];
+
+            for (let i = periods - 1; i < n; i++) {
+                const hl2 = (highs[i] + lows[i]) / 2;
+                const ohlc4 = (candles[i].open + highs[i] + lows[i] + closes[i]) / 4;
+                const atrVal = atrRma[i] || 0;
+                const upBase = hl2 - (multiplier * atrVal);
+                const dnBase = hl2 + (multiplier * atrVal);
+
+                const prevUp = (i > 0 && upArr[i - 1] !== null) ? upArr[i - 1] : upBase;
+                const prevDn = (i > 0 && dnArr[i - 1] !== null) ? dnArr[i - 1] : dnBase;
+                const prevClose = i > 0 ? closes[i - 1] : closes[i];
+
+                const up = prevClose > prevUp ? Math.max(upBase, prevUp) : upBase;
+                const dn = prevClose < prevDn ? Math.min(dnBase, prevDn) : dnBase;
+                upArr[i] = up;
+                dnArr[i] = dn;
+
+                const prevTrend = i > 0 ? trendArr[i - 1] : 1;
+                let trend = prevTrend;
+                if (prevTrend === -1 && closes[i] > prevDn) trend = 1;
+                else if (prevTrend === 1 && closes[i] < prevUp) trend = -1;
+                trendArr[i] = trend;
+
+                const isUp = trend === 1;
+                stBuySellData.push({
+                    time: times[i],
+                    value: isUp ? up : dn,
+                    color: isUp ? '#089981' : '#f23645',
+                    fillTo: ohlc4,
+                    fillColor: isUp ? 'rgba(8, 153, 129, 0.12)' : 'rgba(242, 54, 69, 0.12)'
+                });
+
+                if (i > periods - 1) {
+                    if (trend === 1 && prevTrend === -1) {
+                        quickSignals.push({
+                            time: times[i],
+                            type: 'BUY',
+                            anchorPrice: up,
+                            drawDot: true,
+                            pillLabel: true,
+                            shape: 'labelup',
+                            color: '#089981',
+                            label: 'Buy'
+                        });
+                    } else if (trend === -1 && prevTrend === 1) {
+                        quickSignals.push({
+                            time: times[i],
+                            type: 'SELL',
+                            anchorPrice: dn,
+                            drawDot: true,
+                            pillLabel: true,
+                            shape: 'labeldown',
+                            color: '#f23645',
+                            label: 'Sell'
+                        });
+                    }
+                }
+            }
+
+            indicators.push({
+                title: 'Super trend buy sell',
+                color: '#089981',
+                linewidth: 2,
+                pane: 'main',
+                data: stBuySellData
+            });
+        }
+
         // RSI (14) Sub-Pane
         if (document.getElementById('ind-rsi')?.checked) {
             const rsi = this.calcRsi(closes, 14);
@@ -3022,10 +3232,18 @@ class OpenChartApp {
         } else {
             this.chart.setIndicators(indicators);
         }
+        if (typeof this.chart.setQuickSignals === 'function') {
+            this.chart.setQuickSignals(quickSignals);
+        }
         if (this.panes) {
             this.panes.forEach((p, id) => {
-                if (id !== 0 && p.chart && typeof p.chart.setQuickIndicators === 'function') {
-                    p.chart.setQuickIndicators(indicators);
+                if (id !== 0 && p.chart) {
+                    if (typeof p.chart.setQuickIndicators === 'function') {
+                        p.chart.setQuickIndicators(indicators);
+                    }
+                    if (typeof p.chart.setQuickSignals === 'function') {
+                        p.chart.setQuickSignals(quickSignals);
+                    }
                 }
             });
         }
@@ -4401,66 +4619,27 @@ class OpenChartApp {
         pane.chart.showLoading(this.cleanSymbol(pane.pair));
 
         let candles = null;
-        // 1. Try local backend
-        try {
-            const ctrl = new AbortController();
-            const tm = setTimeout(() => ctrl.abort(), 2500);
-            const resp = await fetch(`/api/candles?pair=${encodeURIComponent(pane.pair)}&interval=${pane.interval}&limit=160`, { signal: ctrl.signal });
-            clearTimeout(tm);
-            if (resp.ok) {
-                const data = await resp.json();
-                if (Array.isArray(data) && data.length) candles = data;
-            }
-        } catch(e) {}
-
-        // 2. Try Binance open API (Crypto only)
-        if ((!candles || !candles.length) && this.marketMode !== 'ind') {
-            const sym = this.cleanSymbol(pane.pair) + 'USDT';
+        const cleanBase = this.cleanSymbol(pane.pair);
+        // 1. Try local backend only if usable
+        if (this._isBackendUsable()) {
             try {
-                const bCtrl = new AbortController();
-                const bTm = setTimeout(() => bCtrl.abort(), 2500);
-                const bResp = await fetch(`https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${pane.interval}&limit=160`, { signal: bCtrl.signal });
-                clearTimeout(bTm);
-                if (bResp.ok) {
-                    const raw = await bResp.json();
-                    if (Array.isArray(raw) && raw.length) {
-                        candles = raw.map(k => ({
-                            time: k[0],
-                            open: parseFloat(k[1]),
-                            high: parseFloat(k[2]),
-                            low: parseFloat(k[3]),
-                            close: parseFloat(k[4]),
-                            volume: parseFloat(k[5])
-                        }));
-                    }
+                const ctrl = new AbortController();
+                const tm = setTimeout(() => ctrl.abort(), 2000);
+                const resp = await fetch(`/api/candles?pair=${encodeURIComponent(pane.pair)}&interval=${pane.interval}&limit=160`, { signal: ctrl.signal });
+                clearTimeout(tm);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (Array.isArray(data) && data.length) candles = data;
+                } else if (resp.status === 404) {
+                    this.backendAvailable = false;
+                    this._backendLastCheck = Date.now();
                 }
             } catch(e) {}
+        }
 
-            // 2a-ii. Bybit Spot Fallback for CoinDCX-listed altcoins
-            if (!candles || !candles.length) {
-                const bybitMap = { '1m': '1', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '4h': '240', '1d': 'D' };
-                const bybitIv = bybitMap[(pane.interval || '15m').toLowerCase()] || '15';
-                try {
-                    const bbCtrl = new AbortController();
-                    const bbTm = setTimeout(() => bbCtrl.abort(), 2500);
-                    const bbResp = await fetch(`https://api.bybit.com/v5/market/kline?category=spot&symbol=${sym}&interval=${bybitIv}&limit=160`, { signal: bbCtrl.signal });
-                    clearTimeout(bbTm);
-                    if (bbResp.ok) {
-                        const json = await bbResp.json();
-                        const list = json?.result?.list;
-                        if (Array.isArray(list) && list.length) {
-                            candles = list.slice().reverse().map(k => ({
-                                time: parseInt(k[0], 10),
-                                open: parseFloat(k[1]),
-                                high: parseFloat(k[2]),
-                                low: parseFloat(k[3]),
-                                close: parseFloat(k[4]),
-                                volume: parseFloat(k[5] || 0)
-                            }));
-                        }
-                    }
-                } catch(e) {}
-            }
+        // 2. Parallel direct crypto exchanges (Binance + Bitget + Bybit Spot/Linear)
+        if ((!candles || !candles.length) && this.marketMode !== 'ind') {
+            candles = await this.fetchCryptoCandlesFast(cleanBase, pane.interval, 160);
         }
 
         // 2b. Indian Market Relay Fallback
@@ -5046,6 +5225,7 @@ class OpenChartApp {
                     const tick = parsed.data || parsed;
                     if (tick && tick.p) {
                         this.lastBinanceTickTime = Date.now();
+                        this.lastBinanceMsgTime = Date.now();
                         const s = tick.s || '';
                         const p = parseFloat(tick.p);
                         const q = parseFloat(tick.q || 0);
@@ -5055,6 +5235,9 @@ class OpenChartApp {
                     }
                 } catch(err) {}
             };
+
+            this.lastBinanceMsgTime = 0;
+            this.startCryptoFallbackTickLoop();
 
             this.binanceWs.onerror = (err) => {
                 console.warn("[Binance WS] Connection error:", err);
@@ -5073,6 +5256,38 @@ class OpenChartApp {
         } catch (err) {
             setTimeout(() => this.connectDirectBinanceWs(), 3000);
         }
+    }
+
+    startCryptoFallbackTickLoop() {
+        if (this._cryptoFallbackTimer) return;
+        this._cryptoFallbackTimer = setInterval(async () => {
+            if (this.marketMode !== 'crypto') return;
+            if (this.lastBinanceMsgTime && (Date.now() - this.lastBinanceMsgTime) < 3500) return;
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+
+            const clean = this.getCleanSymbol();
+            if (!clean) return;
+            const sym = `${clean}USDT`;
+            try {
+                const ctrl = new AbortController();
+                const tm = setTimeout(() => ctrl.abort(), 1800);
+                const price = await Promise.any([
+                    fetch(`https://api.bitget.com/api/v2/spot/market/tickers?symbol=${sym}`, { signal: ctrl.signal })
+                        .then(r => r.ok ? r.json() : Promise.reject())
+                        .then(j => { const p = parseFloat(j?.data?.[0]?.lastPr); return p > 0 ? p : Promise.reject(); }),
+                    fetch(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${sym}`, { signal: ctrl.signal })
+                        .then(r => r.ok ? r.json() : Promise.reject())
+                        .then(j => { const p = parseFloat(j?.result?.list?.[0]?.lastPrice); return p > 0 ? p : Promise.reject(); }),
+                    fetch(`https://api.bybit.com/v5/market/tickers?category=spot&symbol=${sym}`, { signal: ctrl.signal })
+                        .then(r => r.ok ? r.json() : Promise.reject())
+                        .then(j => { const p = parseFloat(j?.result?.list?.[0]?.lastPrice); return p > 0 ? p : Promise.reject(); })
+                ]);
+                clearTimeout(tm);
+                if (price > 0 && this.cleanSymbol(this.currentPair) === clean) {
+                    this.broadcastTickToPanes(sym, { price, quantity: 0, time: Date.now(), symbol: sym });
+                }
+            } catch (e) {}
+        }, 2800);
     }
 }
 
