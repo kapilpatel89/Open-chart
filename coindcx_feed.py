@@ -230,6 +230,52 @@ class CoinDCXFeed:
         except Exception:
             pass
 
+        # Tertiary Backend Fallback: Bitget Spot & Bybit (Linear/Spot) for CoinDCX pairs like XAUT/Gold
+        try:
+            bitget_gran = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1day"}.get(norm_interval, "1h")
+            bg_url = f"https://api.bitget.com/api/v2/spot/market/candles?symbol={base}USDT&granularity={bitget_gran}&limit={limit}"
+            req = urllib.request.Request(bg_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                payload = json.loads(resp.read().decode())
+                raw_rows = payload.get("data") or []
+                if isinstance(raw_rows, list) and len(raw_rows) > 0:
+                    candles = [{
+                        "time": int(k[0]),
+                        "open": float(k[1]),
+                        "high": float(k[2]),
+                        "low": float(k[3]),
+                        "close": float(k[4]),
+                        "volume": float(k[5] or 0)
+                    } for k in raw_rows]
+                    candles.sort(key=lambda x: x["time"])
+                    self._candles_cache[cache_key] = (now, candles)
+                    return candles
+        except Exception:
+            pass
+
+        try:
+            bybit_iv = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "1h": "60", "4h": "240", "1d": "D"}.get(norm_interval, "60")
+            for cat in ("spot", "linear"):
+                bb_url = f"https://api.bybit.com/v5/market/kline?category={cat}&symbol={base}USDT&interval={bybit_iv}&limit={limit}"
+                req = urllib.request.Request(bb_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    payload = json.loads(resp.read().decode())
+                    raw_rows = (payload.get("result") or {}).get("list") or []
+                    if isinstance(raw_rows, list) and len(raw_rows) > 0:
+                        candles = [{
+                            "time": int(k[0]),
+                            "open": float(k[1]),
+                            "high": float(k[2]),
+                            "low": float(k[3]),
+                            "close": float(k[4]),
+                            "volume": float(k[5] or 0)
+                        } for k in raw_rows]
+                        candles.sort(key=lambda x: x["time"])
+                        self._candles_cache[cache_key] = (now, candles)
+                        return candles
+        except Exception:
+            pass
+
         return []
 
     def fetch_orderbook(self, pair: str, depth: int = 20) -> Dict[str, Any]:

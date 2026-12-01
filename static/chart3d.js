@@ -35,6 +35,8 @@ class OpenChart3D {
         this.quickIndicators = [];
         this.pineIndicators = [];
         this.signals = [];
+        this.quickSignals = [];
+        this.pineSignals = [];
         this.orders = [];
         this.positions = [];
 
@@ -129,12 +131,12 @@ class OpenChart3D {
         this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
         // Layout zones
-        this.priceAxisWidth = this.width < 520 ? 72 : 85;
+        this.priceAxisWidth = this.width < 520 ? 78 : 92;
         this.timeAxisHeight = 32; // Dedicated bottom timeline height
 
         this.hasSubpane = this.indicators.some(ind => ind.pane === 'rsi' || ind.pane === 'macd' || ind.pane === 'sub');
         this.subpaneHeight = this.hasSubpane ? Math.min(100, Math.max(76, Math.round(this.height * 0.2))) : 0;
-        this.volumeHeight = Math.min(72, this.height * 0.13);
+        this.volumeHeight = Math.min(64, Math.max(36, Math.round(this.height * 0.11)));
 
         this.chartHeight = this.height - this.timeAxisHeight - this.subpaneHeight;
         this.mainChartHeight = this.chartHeight - this.volumeHeight;
@@ -186,9 +188,10 @@ class OpenChart3D {
         return -1;
     }
 
-    setCandles(candles, forceReset = true, timeframe = null, symbol = null) {
+    setCandles(candles, forceReset = true, timeframe = null, symbol = null, isFallback = false) {
         this.isLoading = false;
         this.loadingSymbol = '';
+        this.isFallbackData = Boolean(isFallback);
         if (timeframe) this.timeframe = timeframe;
         if (symbol) {
             this.symbol = String(symbol).replace('B-', '').replace('_USDT', '').replace('USDT', '').replace('_', '').toUpperCase();
@@ -221,10 +224,12 @@ class OpenChart3D {
         const tickTime = tick.time ? parseInt(tick.time) : Date.now();
 
         // Anomaly / cross-asset rogue tick protection:
-        // If price differs by > 35% from last candle close, reject this tick to prevent corrupting the chart
-        const priceDiffRatio = Math.abs(price - last.close) / Math.max(0.000001, last.close);
-        if (priceDiffRatio > 0.35 && this.candles.length > 5) {
-            return;
+        // Only apply against verified real candles (if viewing temporary fallback candles, allow live feed to snap cleanly).
+        if (!this.isFallbackData) {
+            const priceDiffRatio = Math.abs(price - last.close) / Math.max(0.00000001, last.close);
+            if (priceDiffRatio > 0.35 && this.candles.length > 5) {
+                return;
+            }
         }
 
         // Check if tick crossed into the next timeframe candle bar
@@ -274,6 +279,22 @@ class OpenChart3D {
         if (tf.endsWith('d')) return (parseInt(tf) || 1) * 86400 * 1000;
         if (tf.endsWith('w')) return (parseInt(tf) || 1) * 7 * 86400 * 1000;
         return 3600 * 1000;
+    }
+
+    _syncMergedSignals() {
+        this.signals = [...(this.quickSignals || []), ...(this.pineSignals || [])];
+    }
+
+    setQuickSignals(signals) {
+        this.quickSignals = signals || [];
+        this._syncMergedSignals();
+        this.render();
+    }
+
+    setPineSignals(signals) {
+        this.pineSignals = signals || [];
+        this._syncMergedSignals();
+        this.render();
     }
 
     _syncMergedIndicators() {
@@ -398,8 +419,10 @@ class OpenChart3D {
             max = p * 1.02;
         }
 
-        // Guarantee at least 1.5% vertical breathing room even on zero volatility/flat bars
-        const padding = Math.max((max - min) * 0.1, (min * 0.015) || 1.0);
+        // Keep tight vertical fit around visible candles (min 0.08% span for completely flat bars)
+        const span = max - min;
+        const minSpan = Math.max(1e-8, Math.abs(max) * 0.0008);
+        const padding = Math.max(span * 0.14, minSpan);
         let baseMin = min - padding;
         let baseMax = max + padding;
 
@@ -407,7 +430,7 @@ class OpenChart3D {
         if (this.userPriceZoom !== 1.0) {
             this.userPriceZoom = Math.max(0.05, Math.min(20.0, this.userPriceZoom));
             const mid = (baseMin + baseMax) / 2.0;
-            const halfSpan = Math.max(0.01, ((baseMax - baseMin) / 2.0) * this.userPriceZoom);
+            const halfSpan = Math.max(1e-8, ((baseMax - baseMin) / 2.0) * this.userPriceZoom);
             baseMin = mid - halfSpan;
             baseMax = mid + halfSpan;
         }
@@ -419,17 +442,21 @@ class OpenChart3D {
         if (!isFinite(price)) price = 0;
         const min = isFinite(this.priceRange.min) ? this.priceRange.min : 0;
         const max = isFinite(this.priceRange.max) ? this.priceRange.max : 100;
-        const range = max - min || 1;
+        const range = (max - min) || 1;
         const ratio = (price - min) / range;
-        const chartH = Math.max(80, this.mainChartHeight || (this.height - 100));
-        return chartH - (ratio * chartH) + 15 + this.offsetY;
+        const topPad = 24;
+        const bottomPad = 8;
+        const usableH = Math.max(60, (this.mainChartHeight || (this.height - 100)) - topPad - bottomPad);
+        return topPad + usableH - (ratio * usableH) + this.offsetY;
     }
 
     yToPrice(y) {
         const { min, max } = this.priceRange;
-        const range = max - min || 1;
-        const chartH = Math.max(80, this.mainChartHeight || (this.height - 100));
-        const ratio = (chartH + 15 + this.offsetY - y) / chartH;
+        const range = (max - min) || 1;
+        const topPad = 24;
+        const bottomPad = 8;
+        const usableH = Math.max(60, (this.mainChartHeight || (this.height - 100)) - topPad - bottomPad);
+        const ratio = (topPad + usableH + this.offsetY - y) / usableH;
         return min + (ratio * range);
     }
 
@@ -671,12 +698,14 @@ class OpenChart3D {
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 4]);
 
-        // Horizontal price grid
-        const stepCount = 8;
+        // Horizontal price grid aligned with right-axis ticks inside main chart height
+        const stepCount = 7;
         const pStep = (this.priceRange.max - this.priceRange.min) / stepCount;
+        const gridMaxY = this.mainChartHeight || (this.height - this.timeAxisHeight);
         for (let i = 0; i <= stepCount; i++) {
             const p = this.priceRange.min + i * pStep;
             const y = this.priceToY(p);
+            if (y < 8 || y > gridMaxY + 4) continue;
             ctx.beginPath();
             ctx.moveTo(0, y);
             ctx.lineTo(this.width - this.priceAxisWidth, y);
@@ -973,7 +1002,20 @@ class OpenChart3D {
                     const y = this.priceToY(pt.value);
                     const segColor = pt.color || ind.color || '#00e676';
 
-                    if (prev && prev.color === segColor) {
+                    if (prev && prev.color === segColor && (candleIdx - prev.idx <= 2)) {
+                        // Optional per-segment TradingView highlighter fill between price (fillTo) and indicator line
+                        if (pt.fillTo !== undefined && prev.fillTo !== undefined && isFinite(pt.fillTo) && isFinite(prev.fillTo)) {
+                            const fY1 = this.priceToY(prev.fillTo);
+                            const fY2 = this.priceToY(pt.fillTo);
+                            ctx.fillStyle = pt.fillColor || (segColor === '#ff1744' || segColor === '#f23645' ? 'rgba(255, 23, 68, 0.11)' : 'rgba(0, 230, 118, 0.11)');
+                            ctx.beginPath();
+                            ctx.moveTo(prev.x, prev.y);
+                            ctx.lineTo(x, y);
+                            ctx.lineTo(x, fY2);
+                            ctx.lineTo(prev.x, fY1);
+                            ctx.closePath();
+                            ctx.fill();
+                        }
                         ctx.beginPath();
                         ctx.strokeStyle = segColor;
                         ctx.moveTo(prev.x, prev.y);
@@ -983,7 +1025,7 @@ class OpenChart3D {
                         ctx.lineTo(x, y);
                         ctx.stroke();
                     }
-                    prev = { x, y, color: segColor };
+                    prev = { x, y, color: segColor, idx: candleIdx, fillTo: pt.fillTo };
                 }
             } else {
                 ctx.strokeStyle = ind.color || '#00f0ff';
@@ -1180,33 +1222,61 @@ class OpenChart3D {
 
             const x = this.candleToX(candleIdx) + this.candleWidth / 2;
             const c = this.candles[candleIdx];
-            const isBuy = sig.type === 'BUY' || sig.shape === 'triangleup';
-            const sigColor = sig.color || (isBuy ? '#00e676' : '#ff1744');
-            const y = isBuy ? this.priceToY(c.low) + 20 : this.priceToY(c.high) - 20;
+            const isBuy = sig.type === 'BUY' || sig.shape === 'triangleup' || sig.shape === 'labelup';
+            const sigColor = sig.color || (isBuy ? '#089981' : '#f23645');
+            const y = (sig.anchorPrice !== undefined && isFinite(sig.anchorPrice))
+                ? this.priceToY(sig.anchorPrice)
+                : (isBuy ? this.priceToY(c.low) + 18 : this.priceToY(c.high) - 18);
 
             ctx.save();
-            ctx.shadowColor = sigColor;
-            ctx.shadowBlur = 10;
-            ctx.fillStyle = sigColor;
-
-            ctx.beginPath();
-            if (isBuy) {
-                ctx.moveTo(x, y - 8);
-                ctx.lineTo(x - 6, y + 2);
-                ctx.lineTo(x + 6, y + 2);
-            } else {
-                ctx.moveTo(x, y + 8);
-                ctx.lineTo(x - 6, y - 2);
-                ctx.lineTo(x + 6, y - 2);
+            if (sig.shape === 'circle' || sig.drawDot) {
+                ctx.fillStyle = sigColor;
+                ctx.beginPath();
+                ctx.arc(x, y, 3.6, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = 1;
+                ctx.stroke();
             }
-            ctx.closePath();
-            ctx.fill();
 
-            ctx.font = 'bold 10px Inter, sans-serif';
-            ctx.fillStyle = '#ffffff';
-            ctx.textAlign = 'center';
-            const textY = isBuy ? y + 14 : y - 10;
-            ctx.fillText(sig.label || (isBuy ? 'BUY' : 'SELL'), x, textY);
+            if (sig.shape === 'labelup' || sig.shape === 'labeldown' || sig.pillLabel) {
+                const lbl = sig.label || (isBuy ? 'Buy' : 'Sell');
+                ctx.font = 'bold 10px Inter, sans-serif';
+                const pw = Math.max(28, ctx.measureText(lbl).width + 12);
+                const ph = 18;
+                const py = isBuy ? y + 8 : y - 8 - ph;
+                ctx.fillStyle = sigColor;
+                this.roundRect(ctx, x - pw / 2, py, pw, ph, 4);
+                ctx.fill();
+                ctx.fillStyle = '#ffffff';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(lbl, x, py + ph / 2);
+            } else if (sig.shape !== 'circle') {
+                ctx.shadowColor = sigColor;
+                ctx.shadowBlur = 10;
+                ctx.fillStyle = sigColor;
+
+                ctx.beginPath();
+                if (isBuy) {
+                    ctx.moveTo(x, y - 8);
+                    ctx.lineTo(x - 6, y + 2);
+                    ctx.lineTo(x + 6, y + 2);
+                } else {
+                    ctx.moveTo(x, y + 8);
+                    ctx.lineTo(x - 6, y - 2);
+                    ctx.lineTo(x + 6, y - 2);
+                }
+                ctx.closePath();
+                ctx.fill();
+
+                ctx.shadowBlur = 0;
+                ctx.font = 'bold 10px Inter, sans-serif';
+                ctx.fillStyle = '#ffffff';
+                ctx.textAlign = 'center';
+                const textY = isBuy ? y + 14 : y - 10;
+                ctx.fillText(sig.label || (isBuy ? 'BUY' : 'SELL'), x, textY);
+            }
             ctx.restore();
         });
     }
@@ -2031,30 +2101,38 @@ class OpenChart3D {
         ctx.rect(chartRight, 0, this.priceAxisWidth, priceRailBottom);
         ctx.clip();
 
-        // Price Axis Ticks (Clean crisp neutral text, zero stray glow shadow)
+        // Price Axis Ticks (Clean crisp neutral text strictly inside main chart bounds, zero stray glow)
         ctx.shadowBlur = 0;
         ctx.shadowColor = 'transparent';
         ctx.fillStyle = this.options.textColor || '#8a99ad';
-        ctx.font = '10px Inter, monospace';
-        ctx.textAlign = 'left';
+        ctx.font = '10px "JetBrains Mono", monospace';
+        ctx.textAlign = 'right';
         ctx.textBaseline = 'middle';
 
-        const stepCount = 8;
+        let liveY = null;
+        if (this.candles.length) {
+            liveY = Math.max(12, Math.min(priceRailBottom - 12, this.priceToY(this.candles[this.candles.length - 1].close)));
+        }
+
+        const tickBottomLimit = Math.min(priceRailBottom - 8, (this.mainChartHeight || priceRailBottom) + 4);
+        const stepCount = 7;
         const pStep = (this.priceRange.max - this.priceRange.min) / stepCount;
         for (let i = 0; i <= stepCount; i++) {
             const p = this.priceRange.min + i * pStep;
             const y = this.priceToY(p);
-            if (y >= 10 && y <= priceRailBottom - 10) {
-                ctx.fillText(this.formatPrice(p), chartRight + 6, y);
+            if (liveY !== null && Math.abs(y - liveY) < 15) continue;
+            if (y >= 14 && y <= tickBottomLimit) {
+                const lbl = this.formatPrice(p);
+                ctx.fillText(lbl, this.width - 6, y);
             }
         }
 
         // Current Market Price Pill (Drawn cleanly above grid ticks)
-        if (this.candles.length) {
+        if (this.candles.length && liveY !== null) {
             const lastCandle = this.candles[this.candles.length - 1];
-            const liveY = Math.max(12, Math.min(priceRailBottom - 12, this.priceToY(lastCandle.close)));
             const isBullish = lastCandle.close >= lastCandle.open;
             const badgeColor = isBullish ? '#00e676' : '#ff1744';
+            const priceLabel = this.formatPrice(lastCandle.close);
 
             ctx.fillStyle = badgeColor;
             ctx.shadowColor = badgeColor;
@@ -2065,10 +2143,10 @@ class OpenChart3D {
             ctx.shadowColor = 'transparent';
 
             ctx.fillStyle = '#000000';
-            ctx.font = 'bold 11px Inter, monospace';
+            ctx.font = priceLabel.length > 9 ? 'bold 10px "JetBrains Mono", monospace' : 'bold 11px "JetBrains Mono", monospace';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(this.formatPrice(lastCandle.close), chartRight + (this.priceAxisWidth / 2), liveY);
+            ctx.fillText(priceLabel, chartRight + (this.priceAxisWidth / 2), liveY);
         }
 
         // Interactive Floating '+' Order Trigger on Price Scale when hovering

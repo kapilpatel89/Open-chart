@@ -23,6 +23,63 @@ if (shortCondition)
     strategy.entry("Short", strategy.short)
 `,
 
+    supertrend_buy_sell: `//@version=4
+study("Super trend buy sell", overlay = true, format=format.price, precision=2, resolution="")
+
+Periods = input(title="ATR Period", type=input.integer, defval=10)
+src = input(hl2, title="Source")
+Multiplier = input(title="ATR Multiplier", type=input.float, step=0.1, defval=3.0)
+changeATR = input(title="Change ATR Calculation Method ?", type=input.bool, defval=true)
+showsignals = input(title="Show Buy/Sell Signals ?", type=input.bool, defval=true)
+highlighting = input(title="Highlighter On/Off ?", type=input.bool, defval=true)
+
+// manual true range
+prevClose = nz(close[1], close)
+trueRange = max(high - low, max(abs(high - prevClose), abs(low - prevClose)))
+
+atr2 = sma(trueRange, Periods)
+atrRma = rma(trueRange, Periods)
+atrVal = changeATR ? atrRma : atr2
+
+upBase = src - (Multiplier * atrVal)
+up = upBase
+up1 = nz(up[1], upBase)
+up := close[1] > up1 ? max(upBase, up1) : upBase
+
+dnBase = src + (Multiplier * atrVal)
+dn = dnBase
+dn1 = nz(dn[1], dnBase)
+dn := close[1] < dn1 ? min(dnBase, dn1) : dnBase
+
+trend = 1
+trend := nz(trend[1], trend)
+trend := trend == -1 and close > dn1 ? 1 : trend == 1 and close < up1 ? -1 : trend
+
+upPlot = plot(trend == 1 ? up : na, title="Up Trend", style=plot.style_linebr, linewidth=2, color=color.green)
+buySignal = trend == 1 and trend[1] == -1
+plotshape(buySignal ? up : na, title="UpTrend Begins", location=location.absolute, style=shape.circle, size=size.tiny, color=color.green, transp=0)
+plotshape(buySignal and showsignals ? up : na, title="Buy", text="Buy", location=location.absolute, style=shape.labelup, size=size.tiny, color=color.green, textcolor=color.white, transp=0)
+
+dnPlot = plot(trend == 1 ? na : dn, title="Down Trend", style=plot.style_linebr, linewidth=2, color=color.red)
+sellSignal = trend == -1 and trend[1] == 1
+plotshape(sellSignal ? dn : na, title="DownTrend Begins", location=location.absolute, style=shape.circle, size=size.tiny, color=color.red, transp=0)
+plotshape(sellSignal and showsignals ? dn : na, title="Sell", text="Sell", location=location.absolute, style=shape.labeldown, size=size.tiny, color=color.red, textcolor=color.white, transp=0)
+
+// hidden helper plot for the fill
+mPlot = plot(ohlc4, title="", style=plot.style_circles, linewidth=0, color=color.new(color.white, 100))
+
+// transparent fills (90 = very light)
+longFillColor = highlighting and trend == 1 ? color.new(color.green, 90) : color.new(color.white, 100)
+shortFillColor = highlighting and trend == -1 ? color.new(color.red, 90) : color.new(color.white, 100)
+fill(mPlot, upPlot, title="UpTrend Highligter", color=longFillColor)
+fill(mPlot, dnPlot, title="DownTrend Highligter", color=shortFillColor)
+
+alertcondition(buySignal, title="SuperTrend Buy", message="SuperTrend Buy!")
+alertcondition(sellSignal, title="SuperTrend Sell", message="SuperTrend Sell!")
+changeCond = trend != trend[1]
+alertcondition(changeCond, title="SuperTrend Direction Change", message="SuperTrend has changed direction!")
+`,
+
     supertrend: `//@version=5
 strategy("Supertrend + Momentum", overlay=true)
 // Volatility & Trend Filter
@@ -321,6 +378,89 @@ class ClientPineEngine {
         return res;
     }
 
+    static calculateRMA(series, period) {
+        const n = series.length;
+        const res = new Array(n).fill(null);
+        if (n < period || period <= 0) return res;
+        let sum = 0;
+        for (let i = 0; i < period; i++) sum += (series[i] || 0);
+        res[period - 1] = sum / period;
+        for (let i = period; i < n; i++) {
+            res[i] = (res[i - 1] * (period - 1) + (series[i] || 0)) / period;
+        }
+        return res;
+    }
+
+    static _splitTopArgs(str) {
+        const parts = [];
+        let depth = 0, inStr = false, quote = '', cur = '';
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if ((ch === '"' || ch === "'") && str[i - 1] !== '\\') {
+                if (!inStr) { inStr = true; quote = ch; }
+                else if (quote === ch) inStr = false;
+            }
+            if (!inStr) {
+                if (ch === '(' || ch === '[') depth++;
+                else if (ch === ')' || ch === ']') depth--;
+                else if (ch === ',' && depth === 0) {
+                    parts.push(cur.trim());
+                    cur = '';
+                    continue;
+                }
+            }
+            cur += ch;
+        }
+        if (cur.trim() !== '') parts.push(cur.trim());
+        return parts;
+    }
+
+    static _findTopTernary(str) {
+        let depth = 0, inStr = false, quote = '', qIdx = -1, ternDepth = 0;
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if ((ch === '"' || ch === "'") && str[i - 1] !== '\\') {
+                if (!inStr) { inStr = true; quote = ch; }
+                else if (quote === ch) inStr = false;
+            }
+            if (inStr) continue;
+            if (ch === '(' || ch === '[') depth++;
+            else if (ch === ')' || ch === ']') depth--;
+            else if (depth === 0) {
+                if (ch === '?') {
+                    if (qIdx === -1) qIdx = i;
+                    ternDepth++;
+                } else if (ch === ':' && ternDepth > 0) {
+                    ternDepth--;
+                    if (ternDepth === 0) return { qIdx, cIdx: i };
+                }
+            }
+        }
+        return null;
+    }
+
+    static _resolvePineColor(rawCol) {
+        if (!rawCol) return null;
+        const s = rawCol.trim();
+        const newM = s.match(/^color\.new\(\s*([^,]+)\s*,\s*(\d+(?:\.\d+)?)\s*\)$/i);
+        if (newM) {
+            const baseHex = this._resolvePineColor(newM[1]) || '#ffffff';
+            const transp = Math.min(100, Math.max(0, parseFloat(newM[2])));
+            const alpha = +(1 - transp / 100).toFixed(3);
+            if (baseHex.startsWith('#') && (baseHex.length === 7 || baseHex.length === 4)) {
+                const full = baseHex.length === 4
+                    ? '#' + baseHex[1] + baseHex[1] + baseHex[2] + baseHex[2] + baseHex[3] + baseHex[3]
+                    : baseHex;
+                const r = parseInt(full.slice(1, 3), 16);
+                const g = parseInt(full.slice(3, 5), 16);
+                const b = parseInt(full.slice(5, 7), 16);
+                return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+            }
+            return baseHex;
+        }
+        return PINE_COLOR_MAP[s] || s;
+    }
+
     static executeScript(code, candles, customInputs = {}, customStyles = {}) {
         if (!candles || !candles.length) {
             return { error: "Candles dataset is empty", plots: [], signals: [], metrics: {}, inputs: {} };
@@ -334,7 +474,7 @@ class ClientPineEngine {
         const volumes = candles.map(c => c.volume);
 
         let scriptTitle = "Pine Script Indicator";
-        const metaMatch = code.match(/(?:indicator|strategy)\(\s*["']([^"']+)["']/);
+        const metaMatch = code.match(/(?:indicator|strategy|study)\(\s*["']([^"']+)["']/);
         if (metaMatch) scriptTitle = metaMatch[1];
 
         const overlayFalse = /overlay\s*=\s*false/i.test(code);
@@ -351,6 +491,7 @@ class ClientPineEngine {
 
         const inputs = {};
         const plots = [];
+        const plotRefs = {};
         const signals = [];
         const strategyEntries = [];
         const lines = code.split('\n');
@@ -369,7 +510,7 @@ class ClientPineEngine {
                     if (offset === 0) return base;
                     const shifted = new Array(n).fill(null);
                     for (let i = 0; i < n; i++) {
-                        shifted[i] = i >= offset ? base[i - offset] : base[0];
+                        shifted[i] = i >= offset ? base[i - offset] : null;
                     }
                     return shifted;
                 }
@@ -402,19 +543,126 @@ class ClientPineEngine {
             return s;
         };
 
+        const evalBarVal = (exprStr, b) => {
+            if (!exprStr) return null;
+            exprStr = stripOuterParens(exprStr);
+            if (exprStr === 'na') return null;
+            if (exprStr === 'true') return true;
+            if (exprStr === 'false') return false;
+
+            const tern = ClientPineEngine._findTopTernary(exprStr);
+            if (tern) {
+                const c = evalBarVal(exprStr.substring(0, tern.qIdx), b);
+                return c ? evalBarVal(exprStr.substring(tern.qIdx + 1, tern.cIdx), b) : evalBarVal(exprStr.substring(tern.cIdx + 1), b);
+            }
+
+            if (exprStr.includes(' and ') || exprStr.includes(' or ')) {
+                const partsAnd = exprStr.split(' and ');
+                return partsAnd.every(sub => {
+                    if (sub.includes(' or ')) {
+                        return sub.split(' or ').some(p => Boolean(evalBarVal(p, b)));
+                    }
+                    return Boolean(evalBarVal(sub, b));
+                });
+            }
+
+            for (const op of ['>=', '<=', '==', '!=', '>', '<']) {
+                const idx = exprStr.indexOf(op);
+                if (idx > 0) {
+                    const vl = evalBarVal(exprStr.substring(0, idx), b);
+                    const vr = evalBarVal(exprStr.substring(idx + op.length), b);
+                    if (vl === null || vr === null || vl === undefined || vr === undefined) return false;
+                    if (op === '>') return vl > vr;
+                    if (op === '<') return vl < vr;
+                    if (op === '>=') return vl >= vr;
+                    if (op === '<=') return vl <= vr;
+                    if (op === '==') return vl === vr;
+                    if (op === '!=') return vl !== vr;
+                }
+            }
+
+            let parenDepth = 0, splitIdx = -1, splitOp = null;
+            for (let c = exprStr.length - 1; c >= 0; c--) {
+                const ch = exprStr[c];
+                if (ch === ')') parenDepth++;
+                else if (ch === '(') parenDepth--;
+                else if (parenDepth === 0 && (ch === '+' || ch === '-') && c > 0 && c < exprStr.length - 1) {
+                    splitIdx = c; splitOp = ch; break;
+                }
+            }
+            if (splitIdx > -1) {
+                const vl = evalBarVal(exprStr.substring(0, splitIdx), b);
+                const vr = evalBarVal(exprStr.substring(splitIdx + 1), b);
+                if (vl === null || vr === null || !isFinite(vl) || !isFinite(vr)) return null;
+                return splitOp === '+' ? vl + vr : vl - vr;
+            }
+
+            parenDepth = 0; splitIdx = -1; splitOp = null;
+            for (let c = exprStr.length - 1; c >= 0; c--) {
+                const ch = exprStr[c];
+                if (ch === ')') parenDepth++;
+                else if (ch === '(') parenDepth--;
+                else if (parenDepth === 0 && (ch === '*' || ch === '/') && c > 0 && c < exprStr.length - 1) {
+                    splitIdx = c; splitOp = ch; break;
+                }
+            }
+            if (splitIdx > -1) {
+                const vl = evalBarVal(exprStr.substring(0, splitIdx), b);
+                const vr = evalBarVal(exprStr.substring(splitIdx + 1), b);
+                if (vl === null || vr === null || !isFinite(vl) || !isFinite(vr)) return null;
+                return splitOp === '*' ? vl * vr : (vr !== 0 ? vl / vr : null);
+            }
+
+            const fnMatch = exprStr.match(/^([a-zA-Z0-9_.]+)\((.*)\)$/);
+            if (fnMatch) {
+                const fn = fnMatch[1];
+                const args = ClientPineEngine._splitTopArgs(fnMatch[2]);
+                if (fn === 'nz') {
+                    const v = evalBarVal(args[0], b);
+                    return (v === null || v === undefined || (typeof v === 'number' && !isFinite(v)))
+                        ? (args[1] !== undefined ? evalBarVal(args[1], b) : 0)
+                        : v;
+                }
+                if (fn === 'max' || fn === 'math.max') {
+                    const v1 = evalBarVal(args[0], b), v2 = evalBarVal(args[1], b);
+                    return (v1 !== null && v2 !== null) ? Math.max(v1, v2) : (v1 ?? v2);
+                }
+                if (fn === 'min' || fn === 'math.min') {
+                    const v1 = evalBarVal(args[0], b), v2 = evalBarVal(args[1], b);
+                    return (v1 !== null && v2 !== null) ? Math.min(v1, v2) : (v1 ?? v2);
+                }
+                if (fn === 'abs' || fn === 'math.abs') {
+                    const v = evalBarVal(args[0], b);
+                    return v !== null && isFinite(v) ? Math.abs(v) : null;
+                }
+            }
+
+            const symM = exprStr.match(/^([a-zA-Z0-9_\.]+)(?:\[(\d+)\])?$/);
+            if (symM) {
+                const name = symM[1], off = symM[2] ? parseInt(symM[2]) : 0;
+                const ref = env[name];
+                if (Array.isArray(ref)) {
+                    return (b - off >= 0 && b - off < n) ? ref[b - off] : null;
+                }
+                if (ref !== undefined) return ref;
+            }
+            const num = parseFloat(exprStr);
+            return !isNaN(num) ? num : null;
+        };
+
         const evalSeriesExpr = (exprStr) => {
             if (!exprStr) return null;
             exprStr = stripOuterParens(exprStr);
+            if (exprStr === 'na') return new Array(n).fill(null);
 
-            // 1. Ternary condition: cond ? trueExpr : falseExpr
-            if (exprStr.includes('?') && exprStr.includes(':')) {
-                const qIdx = exprStr.indexOf('?');
-                const cIdx = exprStr.indexOf(':', qIdx);
-                const condPart = exprStr.substring(0, qIdx).trim();
-                const truePart = exprStr.substring(qIdx + 1, cIdx).trim();
-                const falsePart = exprStr.substring(cIdx + 1).trim();
+            // 1. Balanced Ternary condition: cond ? trueExpr : falseExpr (handles nested ternaries)
+            const tern = ClientPineEngine._findTopTernary(exprStr);
+            if (tern) {
+                const condPart = exprStr.substring(0, tern.qIdx).trim();
+                const truePart = exprStr.substring(tern.qIdx + 1, tern.cIdx).trim();
+                const falsePart = exprStr.substring(tern.cIdx + 1).trim();
 
-                const condVal = env[condPart] !== undefined ? env[condPart] : true;
+                const condVal = env[condPart] !== undefined ? env[condPart] : evalSeriesExpr(condPart);
                 if (typeof condVal === 'boolean') {
                     const chosen = condVal ? truePart : falsePart;
                     return chosen === 'na' ? new Array(n).fill(null) : evalSeriesExpr(chosen);
@@ -532,101 +780,110 @@ class ClientPineEngine {
                 return res;
             }
 
-            // 6. Function calls
-            if (exprStr.startsWith('ta.highest')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const src = getShiftedSeries(args[0]) || highs;
-                const period = resolvePeriod(args[1], 20);
-                const res = new Array(n).fill(null);
-                for (let i = period - 1; i < n; i++) {
-                    let maxV = -Infinity;
-                    for (let j = i - period + 1; j <= i; j++) if (src[j] > maxV) maxV = src[j];
-                    res[i] = maxV;
+            // 6. Function calls (v4 & v5)
+            const fnCall = exprStr.match(/^([a-zA-Z0-9_.]+)\((.*)\)$/);
+            if (fnCall) {
+                const fn = fnCall[1];
+                const args = ClientPineEngine._splitTopArgs(fnCall[2]);
+
+                if (fn === 'nz') {
+                    const s0 = evalSeriesExpr(args[0]);
+                    const s1 = args[1] !== undefined ? evalSeriesExpr(args[1]) : new Array(n).fill(0);
+                    const res = new Array(n).fill(null);
+                    for (let i = 0; i < n; i++) {
+                        const v = s0 ? s0[i] : null;
+                        res[i] = (v !== null && v !== undefined && !(typeof v === 'number' && !isFinite(v))) ? v : (s1 ? s1[i] : 0);
+                    }
+                    return res;
                 }
-                return res;
-            }
-
-            if (exprStr.startsWith('ta.lowest')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const src = getShiftedSeries(args[0]) || lows;
-                const period = resolvePeriod(args[1], 20);
-                const res = new Array(n).fill(null);
-                for (let i = period - 1; i < n; i++) {
-                    let minV = Infinity;
-                    for (let j = i - period + 1; j <= i; j++) if (src[j] < minV) minV = src[j];
-                    res[i] = minV;
+                if (fn === 'max' || fn === 'math.max') {
+                    const s0 = evalSeriesExpr(args[0]), s1 = evalSeriesExpr(args[1]);
+                    return times.map((_, i) => (s0 && s1 && s0[i] !== null && s1[i] !== null) ? Math.max(s0[i], s1[i]) : (s0?.[i] ?? s1?.[i] ?? null));
                 }
-                return res;
-            }
-
-            if (exprStr.startsWith('ta.atr')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const period = resolvePeriod(args[0], 14);
-                return this.calculateATR(highs, lows, closes, period);
-            }
-
-            if (exprStr.startsWith('ta.ema')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const src = getShiftedSeries(args[0]) || closes;
-                const period = resolvePeriod(args[1], 9);
-                return this.calculateEMA(src, period);
-            }
-
-            if (exprStr.startsWith('ta.sma')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const src = getShiftedSeries(args[0]) || closes;
-                const period = resolvePeriod(args[1], 20);
-                return this.calculateSMA(src, period);
-            }
-
-            if (exprStr.startsWith('ta.rsi')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const src = getShiftedSeries(args[0]) || closes;
-                const period = resolvePeriod(args[1], 14);
-                return this.calculateRSI(src, period);
-            }
-
-            if (exprStr.startsWith('ta.vwap')) {
-                return this.calculateVWAP(highs, lows, closes, volumes);
-            }
-
-            if (exprStr.startsWith('ta.macd')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const src = getShiftedSeries(args[0]) || closes;
-                const fast = resolvePeriod(args[1], 12);
-                const slow = resolvePeriod(args[2], 26);
-                const sig = resolvePeriod(args[3], 9);
-                return this.calculateMACD(src, fast, slow, sig).macdLine;
-            }
-
-            if (exprStr.startsWith('ta.crossover')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const s1 = evalSeriesExpr(args[0]);
-                const s2 = evalSeriesExpr(args[1]);
-                const res = new Array(n).fill(false);
-                if (s1 && s2) {
-                    for (let i = 1; i < n; i++) {
-                        if (s1[i] !== null && s2[i] !== null && s1[i - 1] !== null && s2[i - 1] !== null) {
-                            res[i] = (s1[i] > s2[i]) && (s1[i - 1] <= s2[i - 1]);
+                if (fn === 'min' || fn === 'math.min') {
+                    const s0 = evalSeriesExpr(args[0]), s1 = evalSeriesExpr(args[1]);
+                    return times.map((_, i) => (s0 && s1 && s0[i] !== null && s1[i] !== null) ? Math.min(s0[i], s1[i]) : (s0?.[i] ?? s1?.[i] ?? null));
+                }
+                if (fn === 'abs' || fn === 'math.abs') {
+                    const s0 = evalSeriesExpr(args[0]);
+                    return times.map((_, i) => (s0 && s0[i] !== null && isFinite(s0[i])) ? Math.abs(s0[i]) : null);
+                }
+                if (fn === 'rma' || fn === 'ta.rma') {
+                    const src = evalSeriesExpr(args[0]) || closes;
+                    const period = resolvePeriod(args[1], 14);
+                    return this.calculateRMA(src, period);
+                }
+                if (fn === 'sma' || fn === 'ta.sma') {
+                    const src = evalSeriesExpr(args[0]) || closes;
+                    const period = resolvePeriod(args[1], 20);
+                    return this.calculateSMA(src, period);
+                }
+                if (fn === 'ema' || fn === 'ta.ema') {
+                    const src = evalSeriesExpr(args[0]) || closes;
+                    const period = resolvePeriod(args[1], 9);
+                    return this.calculateEMA(src, period);
+                }
+                if (fn === 'rsi' || fn === 'ta.rsi') {
+                    const src = evalSeriesExpr(args[0]) || closes;
+                    const period = resolvePeriod(args[1], 14);
+                    return this.calculateRSI(src, period);
+                }
+                if (fn === 'atr' || fn === 'ta.atr') {
+                    return this.calculateATR(highs, lows, closes, resolvePeriod(args[0], 14));
+                }
+                if (fn === 'ta.highest' || fn === 'highest') {
+                    const src = evalSeriesExpr(args[0]) || highs;
+                    const period = resolvePeriod(args[1], 20);
+                    const res = new Array(n).fill(null);
+                    for (let i = period - 1; i < n; i++) {
+                        let maxV = -Infinity;
+                        for (let j = i - period + 1; j <= i; j++) if (src[j] !== null && src[j] > maxV) maxV = src[j];
+                        res[i] = maxV === -Infinity ? null : maxV;
+                    }
+                    return res;
+                }
+                if (fn === 'ta.lowest' || fn === 'lowest') {
+                    const src = evalSeriesExpr(args[0]) || lows;
+                    const period = resolvePeriod(args[1], 20);
+                    const res = new Array(n).fill(null);
+                    for (let i = period - 1; i < n; i++) {
+                        let minV = Infinity;
+                        for (let j = i - period + 1; j <= i; j++) if (src[j] !== null && src[j] < minV) minV = src[j];
+                        res[i] = minV === Infinity ? null : minV;
+                    }
+                    return res;
+                }
+                if (fn === 'ta.vwap' || fn === 'vwap') {
+                    return this.calculateVWAP(highs, lows, closes, volumes);
+                }
+                if (fn === 'ta.macd' || fn === 'macd') {
+                    const src = getShiftedSeries(args[0]) || closes;
+                    return this.calculateMACD(src, resolvePeriod(args[1], 12), resolvePeriod(args[2], 26), resolvePeriod(args[3], 9)).macdLine;
+                }
+                if (fn === 'ta.crossover' || fn === 'crossover') {
+                    const s1 = evalSeriesExpr(args[0]), s2 = evalSeriesExpr(args[1]);
+                    const res = new Array(n).fill(false);
+                    if (s1 && s2) {
+                        for (let i = 1; i < n; i++) {
+                            if (s1[i] !== null && s2[i] !== null && s1[i - 1] !== null && s2[i - 1] !== null) {
+                                res[i] = (s1[i] > s2[i]) && (s1[i - 1] <= s2[i - 1]);
+                            }
                         }
                     }
+                    return res;
                 }
-                return res;
-            }
-
-            if (exprStr.startsWith('ta.crossunder')) {
-                const args = exprStr.match(/\((.*)\)/)?.[1]?.split(',') || [];
-                const s1 = evalSeriesExpr(args[0]);
-                const s2 = evalSeriesExpr(args[1]);
-                const res = new Array(n).fill(false);
-                if (s1 && s2) {
-                    for (let i = 1; i < n; i++) {
-                        if (s1[i] !== null && s2[i] !== null && s1[i - 1] !== null && s2[i - 1] !== null) {
-                            res[i] = (s1[i] < s2[i]) && (s1[i - 1] >= s2[i - 1]);
+                if (fn === 'ta.crossunder' || fn === 'crossunder') {
+                    const s1 = evalSeriesExpr(args[0]), s2 = evalSeriesExpr(args[1]);
+                    const res = new Array(n).fill(false);
+                    if (s1 && s2) {
+                        for (let i = 1; i < n; i++) {
+                            if (s1[i] !== null && s2[i] !== null && s1[i - 1] !== null && s2[i - 1] !== null) {
+                                res[i] = (s1[i] < s2[i]) && (s1[i - 1] >= s2[i - 1]);
+                            }
                         }
                     }
+                    return res;
                 }
-                return res;
             }
 
             // 7. Base variable or shifted variable
@@ -707,39 +964,160 @@ class ClientPineEngine {
                 continue;
             }
 
-            // Ignore alertcondition
-            if (line.startsWith('alertcondition(')) {
+            // Ignore alertcondition / study / indicator / strategy declaration lines
+            if (line.startsWith('alertcondition(') || line.startsWith('study(') || line.startsWith('indicator(') || line.startsWith('strategy(')) {
                 continue;
             }
 
-            // Variable assignment
-            if (line.includes('=') && !line.startsWith('plot') && !line.startsWith('strategy') && !line.startsWith('alertcondition')) {
-                const [varNameRaw, exprRaw] = line.split('=', 2);
-                const varName = varNameRaw.trim();
-                const expr = exprRaw.trim();
+            // Stateful self-referential bar-by-bar block detection (e.g. up1 = nz(up[1], upBase); up := ... or trend := nz(trend[1], trend); trend := ...)
+            if (line.includes(':=') || (line.includes('=') && !line.startsWith('plot') && idx + 1 < lines.length && lines[idx + 1].trim().includes(':='))) {
+                const stmts = [];
+                let scanIdx = idx;
+                while (scanIdx < lines.length) {
+                    const sl = lines[scanIdx].trim();
+                    if (!sl || sl.startsWith('//')) { scanIdx++; continue; }
+                    if (sl.includes(':=') || (sl.includes('=') && !sl.startsWith('plot') && !sl.startsWith('fill') && (sl.includes('[1]') || stmts.length === 0))) {
+                        const isReassign = sl.includes(':=');
+                        const op = isReassign ? ':=' : '=';
+                        const parts = sl.split(op);
+                        const lhs = parts[0].trim();
+                        const rhs = parts.slice(1).join(op).trim();
+                        stmts.push({ lhs, rhs, isReassign });
+                        if (stmts.length > 0 && isReassign && (scanIdx + 1 >= lines.length || !lines[scanIdx + 1].trim().includes(':='))) {
+                            break;
+                        }
+                        scanIdx++;
+                    } else {
+                        break;
+                    }
+                }
+                if (stmts.some(s => s.isReassign)) {
+                    stmts.forEach(s => {
+                        if (!Array.isArray(env[s.lhs])) {
+                            const initVal = typeof env[s.lhs] === 'number' ? env[s.lhs] : null;
+                            env[s.lhs] = new Array(n).fill(initVal);
+                        }
+                    });
+                    for (let b = 0; b < n; b++) {
+                        for (const s of stmts) {
+                            env[s.lhs][b] = evalBarVal(s.rhs, b);
+                        }
+                    }
+                    idx = scanIdx;
+                    continue;
+                }
+            }
 
-                // 1. input.* calls: input.int(10, title="Lookback Period") or input.float or input(...)
+            // Fill highlighter: fill(p1, p2, title=..., color=...)
+            if (line.startsWith('fill(')) {
+                const fArgs = ClientPineEngine._splitTopArgs(line.match(/fill\((.*)\)/)?.[1] || '');
+                const ref1 = plotRefs[fArgs[0]?.trim()];
+                const ref2 = plotRefs[fArgs[1]?.trim()];
+                let fillCol = 'rgba(0, 230, 118, 0.1)';
+                const colM = line.match(/color\s*=\s*([^,)]+)/);
+                if (colM) {
+                    const rawColExpr = colM[1].trim();
+                    if (env[rawColExpr] && typeof env[rawColExpr] === 'string') {
+                        fillCol = env[rawColExpr];
+                    } else {
+                        fillCol = ClientPineEngine._resolvePineColor(rawColExpr) || fillCol;
+                    }
+                }
+                const targetPlot = (ref2 && !ref2._hidden) ? ref2 : (ref1 && !ref1._hidden ? ref1 : null);
+                const baseSeriesPlot = targetPlot === ref2 ? ref1 : ref2;
+                if (targetPlot && baseSeriesPlot && baseSeriesPlot._rawSeries) {
+                    targetPlot.data.forEach(pt => {
+                        const bIdx = times.indexOf(pt.time);
+                        if (bIdx >= 0 && baseSeriesPlot._rawSeries[bIdx] !== null) {
+                            pt.fillTo = baseSeriesPlot._rawSeries[bIdx];
+                            pt.fillColor = fillCol;
+                        }
+                    });
+                }
+                continue;
+            }
+
+            // Variable assignment & assigned plots (e.g. upPlot = plot(...))
+            if (line.includes('=') && !line.startsWith('plot') && !line.startsWith('strategy') && !line.startsWith('alertcondition') && !line.startsWith('fill')) {
+                const eqIdx = line.indexOf('=');
+                const varName = line.substring(0, eqIdx).trim();
+                const expr = line.substring(eqIdx + 1).trim();
+
+                if (expr.startsWith('plot(')) {
+                    // Fall through to plot handler tracking varName as assignPlotVar
+                    const parsedPlot = (() => {
+                        const inner = expr.match(/plot\((.*)\)/)?.[1] || '';
+                        const pArgs = ClientPineEngine._splitTopArgs(inner);
+                        const seriesExpr = pArgs[0] || 'close';
+                        const titleMatch = expr.match(/title\s*=\s*["']([^"']*)["']/) || expr.match(/["']([^"']+)["']/);
+                        const title = titleMatch ? titleMatch[1] : (varName || seriesExpr);
+                        const colMatch = expr.match(/color\s*=\s*(color\.new\([^)]+\)|[a-zA-Z0-9_\.#]+)/);
+                        let color = ClientPineEngine._resolvePineColor(colMatch ? colMatch[1] : '') || (plots.length === 0 ? '#089981' : '#f23645');
+                        const lwMatch = expr.match(/linewidth\s*=\s*(\d+)/);
+                        const linewidth = lwMatch ? parseInt(lwMatch[1]) : 2;
+                        const isStepline = expr.includes('plot.style_stepline');
+                        const isHidden = linewidth === 0 || color.includes(', 0)');
+                        const dataSeries = evalSeriesExpr(seriesExpr);
+                        if (dataSeries && Array.isArray(dataSeries)) {
+                            const plotObj = {
+                                id: title || varName,
+                                title: title || varName,
+                                rawTitle: title || varName,
+                                color,
+                                linewidth,
+                                style: isStepline ? 'stepline' : 'line',
+                                visible: !isHidden,
+                                _hidden: isHidden,
+                                _rawSeries: dataSeries,
+                                pane: defaultSubPane,
+                                data: isHidden ? [] : times.map((t, i) => ({ time: t, value: dataSeries[i] })).filter(d => d.value !== null && isFinite(d.value))
+                            };
+                            plotRefs[varName] = plotObj;
+                            if (!isHidden) plots.push(plotObj);
+                        }
+                    })();
+                    continue;
+                }
+
+                // 1. input.* calls: input.int(10, ...) or v4 input(title="ATR Period", type=input.integer, defval=10)
                 if (expr.startsWith('input')) {
-                    const m = expr.match(/input(?:\.[a-zA-Z]+)?\(\s*([^,)]+)(?:,\s*(?:title\s*=\s*)?["']([^"']+)["'])?/);
-                    let defVal = m ? m[1].trim() : '10';
-                    let inputTitle = (m && m[2]) ? m[2].trim() : varName;
-                    let parsedVal = parseFloat(defVal);
+                    const inner = expr.match(/\((.*)\)/)?.[1] || '';
+                    const iArgs = ClientPineEngine._splitTopArgs(inner);
+                    let defRaw = null, inputTitle = varName;
+                    for (const a of iArgs) {
+                        const km = a.match(/^([a-zA-Z_]+)\s*=\s*(.+)$/);
+                        if (km) {
+                            const k = km[1].trim().toLowerCase(), v = km[2].trim();
+                            if (k === 'defval') defRaw = v;
+                            else if (k === 'title') inputTitle = v.replace(/['"]/g, '');
+                        } else if (defRaw === null) {
+                            defRaw = a.trim();
+                        }
+                    }
+                    if (defRaw === null) defRaw = '10';
+                    let parsedVal = parseFloat(defRaw);
                     let inputType = 'int';
                     if (isNaN(parsedVal)) {
-                        if (defVal.toLowerCase() === 'true') { parsedVal = true; inputType = 'bool'; }
-                        else if (defVal.toLowerCase() === 'false') { parsedVal = false; inputType = 'bool'; }
-                        else { parsedVal = defVal.replace(/['"]/g, ''); inputType = 'string'; }
+                        if (defRaw.toLowerCase() === 'true') { parsedVal = true; inputType = 'bool'; }
+                        else if (defRaw.toLowerCase() === 'false') { parsedVal = false; inputType = 'bool'; }
+                        else if (env[defRaw] !== undefined) { parsedVal = env[defRaw]; inputType = 'series'; }
+                        else { parsedVal = defRaw.replace(/['"]/g, ''); inputType = 'string'; }
                     } else {
                         inputType = Number.isInteger(parsedVal) ? 'int' : 'float';
                     }
 
-                    // User customization override from settings modal
                     if (customInputs && customInputs[varName] !== undefined) {
                         parsedVal = customInputs[varName];
                     }
-
-                    inputs[varName] = { id: varName, title: inputTitle, value: parsedVal, type: inputType, defVal: defVal };
+                    inputs[varName] = { id: varName, title: inputTitle, value: parsedVal, type: inputType, defVal: defRaw };
                     env[varName] = parsedVal;
+                    continue;
+                }
+
+                // Detect dynamic fill color strings like longFillColor = ... ? color.new(color.green, 90) : ...
+                if (expr.includes('color.new(') || expr.includes('color.')) {
+                    const activeColorM = expr.match(/color\.new\([^)]+\)/);
+                    env[varName] = activeColorM ? (ClientPineEngine._resolvePineColor(activeColorM[0]) || 'rgba(0, 230, 118, 0.1)') : 'rgba(0, 230, 118, 0.1)';
                     continue;
                 }
 
@@ -752,22 +1130,20 @@ class ClientPineEngine {
             if (line.startsWith('plot(') || line.startsWith('plot ')) {
                 const argsMatch = line.match(/plot\((.*)\)/);
                 if (argsMatch) {
-                    const inner = argsMatch[1];
-                    const firstComma = inner.indexOf(',');
-                    const seriesExpr = (firstComma > -1 ? inner.substring(0, firstComma) : inner).trim();
+                    const pArgs = ClientPineEngine._splitTopArgs(argsMatch[1]);
+                    const seriesExpr = (pArgs[0] || 'close').trim();
                     const titleMatch = line.match(/title\s*=\s*["']([^"']+)["']/) || line.match(/["']([^"']+)["']/);
                     const title = titleMatch ? titleMatch[1] : seriesExpr;
 
-                    const colorParamMatch = line.match(/color\s*=\s*([a-zA-Z0-9_\.#]+)/);
+                    const colorParamMatch = line.match(/color\s*=\s*(color\.new\([^)]+\)|[a-zA-Z0-9_\.#]+)/);
                     let rawColor = colorParamMatch ? colorParamMatch[1].trim() : '';
-                    let color = PINE_COLOR_MAP[rawColor] || rawColor || (plots.length === 0 ? '#f23645' : '#089981');
+                    let color = ClientPineEngine._resolvePineColor(rawColor) || (plots.length === 0 ? '#f23645' : '#089981');
 
                     const lwMatch = line.match(/linewidth\s*=\s*(\d+)/);
                     let linewidth = lwMatch ? parseInt(lwMatch[1]) : 2;
 
                     const isStepline = line.includes('plot.style_stepline') || line.includes('style=plot.style_stepline');
 
-                    // Custom style overrides from Settings modal
                     let isVisible = true;
                     if (customStyles && customStyles[title]) {
                         if (customStyles[title].color) color = customStyles[title].color;
@@ -800,27 +1176,33 @@ class ClientPineEngine {
             if (line.startsWith('plotshape(')) {
                 const argsMatch = line.match(/plotshape\((.*)\)/);
                 if (argsMatch) {
-                    const inner = argsMatch[1];
-                    const parts = inner.split(',');
-                    const condName = parts[0].trim();
-                    const condData = env[condName] || evalSeriesExpr(condName);
+                    const pArgs = ClientPineEngine._splitTopArgs(argsMatch[1]);
+                    const firstExpr = (pArgs[0] || '').trim();
+                    const condData = env[firstExpr] || evalSeriesExpr(firstExpr);
                     const titleMatch = line.match(/title\s*=\s*["']([^"']+)["']/);
                     const textMatch = line.match(/text\s*=\s*["']([^"']+)["']/);
-                    const colorMatch = line.match(/color\s*=\s*([a-zA-Z0-9_\.#]+)/);
-                    const rawCol = colorMatch ? colorMatch[1].trim() : '';
-                    const color = PINE_COLOR_MAP[rawCol] || rawCol || '#ffaa00';
-                    const isBelow = line.includes('location.belowbar') || line.includes('shape.triangleup');
+                    const colorMatch = line.match(/color\s*=\s*(color\.new\([^)]+\)|[a-zA-Z0-9_\.#]+)/);
+                    const color = ClientPineEngine._resolvePineColor(colorMatch ? colorMatch[1] : '') || '#ffaa00';
+                    const isCircle = line.includes('shape.circle');
+                    const isLabelUp = line.includes('shape.labelup');
+                    const isLabelDown = line.includes('shape.labeldown');
+                    const isAbsolute = line.includes('location.absolute');
+                    const isBuyShape = isLabelUp || line.includes('location.belowbar') || line.includes('shape.triangleup') || /buy/i.test(textMatch?.[1] || titleMatch?.[1] || '');
 
                     if (condData && Array.isArray(condData)) {
                         for (let i = 0; i < n; i++) {
-                            if (condData[i]) {
+                            const val = condData[i];
+                            if (val !== null && val !== false && val !== undefined && (!isAbsolute || typeof val === 'number')) {
+                                const shapeType = isCircle ? 'circle' : (isLabelUp ? 'labelup' : (isLabelDown ? 'labeldown' : (isBuyShape ? 'triangleup' : 'triangledown')));
                                 signals.push({
                                     time: times[i],
-                                    type: isBelow ? 'BUY' : 'SELL',
-                                    price: isBelow ? lows[i] * 0.998 : highs[i] * 1.002,
-                                    label: textMatch ? textMatch[1] : (titleMatch ? titleMatch[1] : 'SIGNAL'),
+                                    type: isBuyShape ? 'BUY' : 'SELL',
+                                    price: typeof val === 'number' ? val : (isBuyShape ? lows[i] * 0.998 : highs[i] * 1.002),
+                                    anchorPrice: isAbsolute && typeof val === 'number' ? val : undefined,
+                                    pillLabel: isLabelUp || isLabelDown,
+                                    label: textMatch ? textMatch[1] : (isCircle ? '' : (titleMatch ? titleMatch[1] : 'SIGNAL')),
                                     color: color,
-                                    shape: isBelow ? 'triangleup' : 'triangledown'
+                                    shape: shapeType
                                 });
                             }
                         }
@@ -1363,13 +1745,21 @@ plot(support, title="Support", color=color.green, linewidth=2)
             }
         }
 
-        // Backend deep verification
+        // Backend deep verification (skip cleanly when static/offline to prevent lag)
+        if (window.app && window.app.backendAvailable === false) {
+            return { valid: true };
+        }
         try {
+            const ctrl = new AbortController();
+            const tm = setTimeout(() => ctrl.abort(), 1500);
             const resp = await fetch('/api/pine/verify', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ code: code })
+                body: JSON.stringify({ code: code }),
+                signal: ctrl.signal
             });
+            clearTimeout(tm);
+            if (!resp.ok) return { valid: true };
             const data = await resp.json();
             return data;
         } catch (e) {
@@ -1620,14 +2010,18 @@ plot(support, title="Support", color=color.green, linewidth=2)
             }
         });
 
-        // Apply to main chart (preserving quick indicators)
+        // Apply to main chart (preserving quick indicators and quick signals)
         if (this.chart) {
             if (typeof this.chart.setPineIndicators === 'function') {
                 this.chart.setPineIndicators(combinedPlots);
             } else {
                 this.chart.setIndicators(combinedPlots);
             }
-            this.chart.setSignals(combinedSignals);
+            if (typeof this.chart.setPineSignals === 'function') {
+                this.chart.setPineSignals(combinedSignals);
+            } else {
+                this.chart.setSignals(combinedSignals);
+            }
         }
 
         // Apply to all chart panes in multi-chart layouts
@@ -1639,7 +2033,11 @@ plot(support, title="Support", color=color.green, linewidth=2)
                     } else {
                         pane.chart.setIndicators(combinedPlots);
                     }
-                    pane.chart.setSignals(combinedSignals);
+                    if (typeof pane.chart.setPineSignals === 'function') {
+                        pane.chart.setPineSignals(combinedSignals);
+                    } else {
+                        pane.chart.setSignals(combinedSignals);
+                    }
                 }
             });
         }
