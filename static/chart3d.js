@@ -37,6 +37,8 @@ class OpenChart3D {
         this.signals = [];
         this.quickSignals = [];
         this.pineSignals = [];
+        this.icebergZones = [];
+        this.showIcebergZones = true;
         this.orders = [];
         this.positions = [];
 
@@ -297,6 +299,12 @@ class OpenChart3D {
         this.render();
     }
 
+    setIcebergZones(zones, show = true) {
+        this.icebergZones = Array.isArray(zones) ? zones : [];
+        this.showIcebergZones = show !== false;
+        this.render();
+    }
+
     _syncMergedIndicators() {
         this.indicators = [...(this.quickIndicators || []), ...(this.pineIndicators || [])];
         this.hasSubpane = this.indicators.some(ind => ind.pane === 'rsi' || ind.pane === 'macd' || ind.pane === 'sub');
@@ -533,7 +541,12 @@ class OpenChart3D {
             console.error("Signals render error:", e);
         }
 
-        // 7. Interactive Draggable Orders (Entry, TP, SL)
+        // 7. Interactive Draggable Orders (Entry, TP, SL) & Iceberg Price Zones
+        try {
+            this.drawIcebergZones(ctx);
+        } catch (e) {
+            console.error("Iceberg zone render error:", e);
+        }
         try {
             this.drawInteractiveOrders(ctx);
         } catch (e) {
@@ -1279,6 +1292,67 @@ class OpenChart3D {
             }
             ctx.restore();
         });
+    }
+
+    drawIcebergZones(ctx) {
+        if (!this.showIcebergZones || !this.icebergZones || !this.icebergZones.length || !this.candles.length) return;
+        const lastClose = this.candles[this.candles.length - 1]?.close;
+        if (!lastClose || lastClose <= 0) return;
+
+        const chartRight = this.width - this.priceAxisWidth;
+        const maxDrawY = (this.mainChartHeight || this.chartHeight || this.height) - 6;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 6, chartRight, Math.max(40, maxDrawY - 6));
+        ctx.clip();
+
+        this.icebergZones.slice(0, 4).forEach((z, idx) => {
+            const p = parseFloat(z.iceberg_price);
+            if (!isFinite(p) || p <= 0) return;
+            if (p > lastClose * 3.5 || p < lastClose * 0.25) return;
+
+            const y = this.priceToY(p);
+            if (y < 14 || y > maxDrawY - 6) return;
+
+            const isCall = (z.signal || '').toUpperCase() === 'CALL';
+            const fillCol = isCall ? 'rgba(0, 230, 118, 0.10)' : 'rgba(255, 23, 68, 0.10)';
+            const strokeCol = isCall ? 'rgba(0, 230, 118, 0.72)' : 'rgba(255, 23, 68, 0.72)';
+            const pillBg = isCall ? 'rgba(4, 34, 24, 0.90)' : 'rgba(40, 8, 18, 0.90)';
+
+            ctx.fillStyle = fillCol;
+            ctx.fillRect(0, y - 5, chartRight, 10);
+
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1.2;
+            ctx.setLineDash([6, 4]);
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(chartRight, y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            const pTxt = this.formatPrice(p, true);
+            const lbl = `🧊 ICE ${isCall ? 'CALL' : 'PUT'} ${pTxt} (${z.vol_ratio || 1.5}x)`;
+            ctx.font = 'bold 10px "JetBrains Mono", monospace';
+            const pw = ctx.measureText(lbl).width + 14;
+            const px = Math.min(chartRight - pw - 6, 12 + (idx % 2) * 0);
+            const py = Math.max(14, Math.min(maxDrawY - 14, y));
+
+            ctx.fillStyle = pillBg;
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1;
+            this.roundRect(ctx, px, py - 9, pw, 18, 4);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = isCall ? '#00e676' : '#ff4d6d';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(lbl, px + 7, py);
+        });
+
+        ctx.restore();
     }
 
     drawInteractiveOrders(ctx) {
