@@ -36,47 +36,66 @@ body {
     background-color: var(--bg-main);
     color: var(--text-primary);
     font-family: var(--font-ui);
-    overflow: hidden;
-    height: 100vh;
-    width: 100vw;
+    overflow-x: hidden;
+    overflow-y: auto;
+    min-height: 100vh;
+    width: 100%;
     user-select: none;
 }
 
-/* App Container Layout */
+/* App Container Layout (Full scrollable page: Graph above, Full Iceberg List below) */
 .app-container {
     display: flex;
     flex-direction: column;
-    height: 100vh;
-    width: 100vw;
+    min-height: 100vh;
+    width: 100%;
     background: radial-gradient(circle at 50% 0%, #101625 0%, #05070a 60%);
 }
 
-/* --- TOP NAVIGATION BAR (Uncluttered Balanced 3-Zone Bar) --- */
+/* --- TOP NAVIGATION BAR (Zero-Overlap Responsive Layout) --- */
 .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 48px;
-    background: rgba(9, 12, 19, 0.92);
+    flex-wrap: wrap;
+    min-height: 48px;
+    height: auto;
+    background: rgba(9, 12, 19, 0.94);
     backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--border-color);
-    padding: 0 12px;
-    gap: 8px;
+    padding: 5px 12px;
+    row-gap: 5px;
+    column-gap: 10px;
     z-index: 100;
+    position: sticky;
+    top: 0;
 }
 
 .topbar-left, .topbar-center, .topbar-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px;
     min-width: 0;
 }
 
 .topbar-center {
-    flex-shrink: 1;
+    flex-shrink: 0;
 }
 
 .topbar-right {
+    flex-shrink: 0;
+    margin-left: auto;
+}
+
+.topbar .btn-secondary,
+.topbar .mode-switch-btn,
+.topbar .market-search-box,
+.topbar .symbol-display-text,
+.topbar .symbol-display-badge,
+.topbar .account-pill,
+.topbar .logo {
+    white-space: nowrap;
     flex-shrink: 0;
 }
 
@@ -100,13 +119,20 @@ body {
     margin: 2px 0;
 }
 
-@media (max-width: 1360px) {
+@media (max-width: 1540px) {
     .ticker-stats {
         display: none;
     }
     .topbar {
-        padding: 0 8px;
-        gap: 6px;
+        padding: 5px 10px;
+        row-gap: 4px;
+    }
+    .topbar-center {
+        order: 3;
+        width: 100%;
+        justify-content: flex-start;
+        padding-top: 4px;
+        border-top: 1px solid rgba(255, 255, 255, 0.05);
     }
     .btn-secondary {
         padding: 5px 9px;
@@ -457,10 +483,16 @@ body {
 /* --- MAIN WORKSPACE --- */
 .main-workspace {
     display: flex;
-    flex: 1;
-    min-height: 52vh;
+    flex: none;
+    height: calc(100vh - 96px);
+    min-height: 480px;
     position: relative;
     overflow: hidden;
+}
+
+.app-container:has(.bottom-dock.hidden) .main-workspace,
+.app-container:has(.bottom-dock.collapsed) .main-workspace {
+    height: calc(100vh - 54px);
 }
 
 .chart-wrapper {
@@ -1144,15 +1176,15 @@ body {
     padding: 20px 0;
 }
 
-/* --- BOTTOM DOCK --- */
+/* --- BOTTOM DOCK (Naturally expands with page scroll for full Iceberg list) --- */
 .bottom-dock {
-    height: 248px;
+    height: auto;
+    min-height: 360px;
     flex-shrink: 0;
     background: var(--bg-surface);
     border-top: 1px solid var(--border-color);
     display: flex;
     flex-direction: column;
-    transition: height 0.25s ease;
     z-index: 30;
 }
 
@@ -1161,7 +1193,9 @@ body {
 }
 
 .bottom-dock.collapsed {
-    height: 38px;
+    height: 38px !important;
+    min-height: 38px !important;
+    overflow: hidden !important;
 }
 
 .dock-header {
@@ -2087,8 +2121,9 @@ canvas {
 
 @media (max-width: 768px) {
     .main-workspace {
-        flex: 1;
-        min-height: 0;
+        flex: none;
+        height: 60vh;
+        min-height: 360px;
     }
 
     .topbar {
@@ -2166,10 +2201,10 @@ canvas {
         box-shadow: -10px 0 30px rgba(0, 0, 0, 0.85);
     }
 
-    /* Bottom Dock (Pine IDE) Responsive */
+    /* Bottom Dock (Scrolls naturally on page) */
     .bottom-dock {
-        height: 55vh;
-        max-height: 420px;
+        height: auto;
+        min-height: 320px;
     }
 
     /* Modals Responsive */
@@ -3197,8 +3232,8 @@ canvas {
         font-size: 10px;
     }
     .bottom-dock {
-        height: 38vh;
-        max-height: 280px;
+        height: auto;
+        min-height: 320px;
     }
     .iceberg-toolbar {
         flex-wrap: wrap;
@@ -3219,8 +3254,8 @@ canvas {
 .iceberg-panel {
     display: flex;
     flex-direction: column;
-    height: 100%;
-    overflow: hidden;
+    height: auto;
+    overflow: visible;
     background: var(--bg-surface);
 }
 
@@ -3310,9 +3345,10 @@ canvas {
 }
 
 .iceberg-table-wrap {
-    flex: 1;
-    overflow: auto;
-    min-height: 0;
+    flex: none;
+    overflow-x: auto;
+    overflow-y: visible;
+    padding-bottom: 24px;
 }
 
 .iceberg-table th {
