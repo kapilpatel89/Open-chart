@@ -269,7 +269,7 @@ def scan_all_icebergs(
         for sym, cfg in INDIAN_INDICES.items():
             if sym != "INDIA VIX":
                 ind_targets.append((sym, cfg["display_name"]))
-        for eq in INDIAN_EQUITIES[:10]:
+        for eq in INDIAN_EQUITIES[:6]:
             ind_targets.append((eq["symbol"], eq["name"]))
 
     crypto_targets: List[tuple] = []
@@ -289,7 +289,7 @@ def scan_all_icebergs(
             if m["symbol"] not in seen_c:
                 crypto_targets.append((m["symbol"], m["name"]))
                 seen_c.add(m["symbol"])
-            if len(crypto_targets) >= 16:
+            if len(crypto_targets) >= 12:
                 break
 
     def _scan_ind(item):
@@ -304,7 +304,7 @@ def scan_all_icebergs(
         ob = feed.fetch_orderbook(sym, depth=15)
         return (sym, detect_icebergs_for_candles(sym, nm, candles, market_type="crypto", orderbook=ob))
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=14) as pool:
         if ind_targets:
             for sym, out in pool.map(_scan_ind, ind_targets):
                 if out["best"]:

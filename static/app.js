@@ -1286,7 +1286,9 @@ class OpenChartApp {
             this.syncIndianLiveMarkets().catch(() => {});
         }
         await this.loadPortfolio();
+        this.updateIcebergMarketScopeUI();
         await this.onMarketChange();
+        this.runIcebergScan(true);
     }
 
     checkIndianMarketSession() {
@@ -2709,7 +2711,7 @@ class OpenChartApp {
         return true;
     }
 
-    async fetchCryptoCandlesFast(cleanBase, interval, limit = 250, externalSignal = null) {
+    async fetchCryptoCandlesFast(cleanBase, interval, limit = 250, externalSignal = null, timeoutMs = 2400) {
         const sym = `${cleanBase}USDT`;
         const iv = (interval || '1h').toLowerCase();
         const bybitMap = { '1m': '1', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '4h': '240', '1d': 'D' };
@@ -2724,7 +2726,7 @@ class OpenChartApp {
                 if (externalSignal.aborted) throw new Error('aborted');
                 externalSignal.addEventListener('abort', onAbort, { once: true });
             }
-            const tm = setTimeout(() => ctrl.abort(), 2400);
+            const tm = setTimeout(() => ctrl.abort(), timeoutMs);
             try {
                 return await fn(ctrl.signal);
             } finally {
@@ -5339,10 +5341,12 @@ class OpenChartApp {
        INSTITUTIONAL ICEBERG ORDER & ABSORPTION DETECTOR (INDICES + CRYPTO)
        ========================================================================= */
     setupIcebergDetector() {
-        this.icebergScope = 'all';
+        this.icebergScope = 'market';
         this.icebergResults = [];
         this.activeChartIcebergZones = [];
         this.showIcebergZonesOverlay = true;
+        this._icebergCache = new Map();
+        this.updateIcebergMarketScopeUI();
 
         const topToggle = document.getElementById('btn-toggle-iceberg');
         if (topToggle) {
@@ -5370,7 +5374,7 @@ class OpenChartApp {
                 btn.addEventListener('click', () => {
                     scopeTabs.querySelectorAll('.ice-filter-btn').forEach(b => b.classList.remove('active'));
                     btn.classList.add('active');
-                    this.icebergScope = btn.dataset.scope || 'all';
+                    this.icebergScope = btn.dataset.scope || 'market';
                     this.renderIcebergTable();
                 });
             });
@@ -5394,6 +5398,13 @@ class OpenChartApp {
         const scanBtn = document.getElementById('btn-scan-icebergs');
         if (scanBtn) {
             scanBtn.addEventListener('click', () => this.runIcebergScan(false));
+        }
+    }
+
+    updateIcebergMarketScopeUI() {
+        const mBtn = document.getElementById('btn-ice-scope-market');
+        if (mBtn) {
+            mBtn.textContent = this.marketMode === 'ind' ? '🇮🇳 All IND Indices & Stocks' : '🪙 All Crypto';
         }
     }
 
@@ -5625,27 +5636,108 @@ class OpenChartApp {
     }
 
     async runIcebergScan(silent = false) {
-        const btn = document.getElementById('btn-scan-icebergs');
-        if (btn && !silent) {
-            btn.textContent = '⏳ Scanning...';
-            btn.disabled = true;
-        }
+        const activeMode = this.marketMode === 'ind' ? 'ind' : 'crypto';
         const tf = document.getElementById('iceberg-tf-select')?.value || this.currentInterval || '15m';
+        const btn = document.getElementById('btn-scan-icebergs');
+        this.updateIcebergMarketScopeUI();
 
-        // 1. Always refresh active open chart first for instant feedback
+        this._icebergScanSeq = (this._icebergScanSeq || 0) + 1;
+        const mySeq = this._icebergScanSeq;
+
+        // 1. Always refresh active open chart zones immediately (0ms)
         this.refreshActiveChartIcebergs();
 
-        // 2. Try fast backend Iceberg scanner if server online
+        // 2. Return fresh cached scan immediately (<25s old) if silent background trigger
+        const cacheKey = `${activeMode}_${tf}`;
+        const cached = this._icebergCache?.get(cacheKey);
+        if (silent && cached && (Date.now() - cached.ts) < 25000 && cached.rows.length) {
+            this.icebergResults = cached.rows;
+            this.renderIcebergTable();
+            return;
+        }
+
+        // 3. Build STRICT market-specific target list (ONLY Crypto in Crypto mode, ONLY Indian Indices/Stocks in IND mode)
+        let tasks = [];
+        if (activeMode === 'ind') {
+            const indPool = (this.indianMarkets && this.indianMarkets.length ? this.indianMarkets : this.getDefaultIndianMarkets())
+                .filter(m => m.symbol !== 'INDIA VIX');
+            tasks = indPool.slice(0, 11).map(m => ({
+                symbol: m.symbol,
+                name: m.name,
+                mode: 'ind',
+                basePrice: parseFloat(m.last_price) || 0
+            }));
+        } else {
+            const cryptoPool = (this.cryptoMarkets && this.cryptoMarkets.length ? this.cryptoMarkets : [
+                { symbol: 'BTC_USDT', name: 'BTC / USDT' },
+                { symbol: 'ETH_USDT', name: 'ETH / USDT' },
+                { symbol: 'SOL_USDT', name: 'SOL / USDT' },
+                { symbol: 'XAUT_USDT', name: 'XAUT / USDT' },
+                { symbol: 'PAXG_USDT', name: 'PAXG / USDT' },
+                { symbol: 'XRP_USDT', name: 'XRP / USDT' },
+                { symbol: 'DOGE_USDT', name: 'DOGE / USDT' },
+                { symbol: 'BNB_USDT', name: 'BNB / USDT' },
+                { symbol: 'SUI_USDT', name: 'SUI / USDT' },
+                { symbol: 'NEAR_USDT', name: 'NEAR / USDT' }
+            ]);
+            const priorityKeys = ['BTC', 'ETH', 'SOL', 'XAUT', 'PAXG', 'XRP', 'DOGE', 'BNB', 'SUI', 'NEAR'];
+            const seenC = new Set();
+            const curClean = this.getCleanSymbol();
+            if (curClean && !priorityKeys.includes(curClean)) {
+                priorityKeys.unshift(curClean);
+            }
+            priorityKeys.slice(0, 10).forEach(k => {
+                if (seenC.has(k)) return;
+                seenC.add(k);
+                const found = cryptoPool.find(m => this.cleanSymbol(m.symbol) === k) || { symbol: `${k}_USDT`, name: `${k} / USDT` };
+                tasks.push({ symbol: found.symbol, name: found.name, mode: 'crypto', basePrice: parseFloat(found.last_price) || 0 });
+            });
+        }
+
+        // 4. Instant 0ms Preliminary Seed Render from cached/active candles (no slow blank wait!)
+        const activeClean = this.getCleanSymbol();
+        const instantRows = [];
+        for (const t of tasks) {
+            const clean = this.cleanSymbol(t.symbol);
+            const ck = `${t.symbol}_${tf}`;
+            let cndl = null;
+            if (clean === activeClean && this.chart?.candles?.length >= 25) {
+                cndl = this.chart.candles;
+            } else if (this.candleCache && this.candleCache.has(ck)) {
+                cndl = this.candleCache.get(ck);
+            } else {
+                const prevM = this.marketMode;
+                cndl = this.generateFallbackCandles(t.symbol, t.basePrice || this.getKnownBasePrice(t.symbol));
+                this.marketMode = prevM;
+            }
+            const out = this.detectIcebergsClient(t.symbol, t.name, cndl, t.mode, clean === activeClean ? this.latestOrderBook : null);
+            if (out.best) instantRows.push(out.best);
+        }
+        instantRows.sort((a, b) => (b.confidence - Math.abs(b.dist_pct) * 2) - (a.confidence - Math.abs(a.dist_pct) * 2));
+        this.icebergResults = instantRows;
+        this.renderIcebergTable();
+
+        if (btn && !silent) {
+            btn.textContent = '↻ Syncing...';
+            btn.disabled = true;
+        }
+
+        // 5. Try fast backend Iceberg scanner if server online (short 2.6s timeout, single market only)
         if (this._isBackendUsable()) {
             try {
                 const ctrl = new AbortController();
-                const tm = setTimeout(() => ctrl.abort(), 7000);
-                const resp = await fetch(`/api/iceberg/scan?scope=all&interval=${tf}&pair=${encodeURIComponent(this.currentPair)}`, { signal: ctrl.signal });
+                const tm = setTimeout(() => ctrl.abort(), 2600);
+                const resp = await fetch(`/api/iceberg/scan?scope=${activeMode}&interval=${tf}&pair=${encodeURIComponent(this.currentPair)}`, { signal: ctrl.signal });
                 clearTimeout(tm);
+                if (mySeq !== this._icebergScanSeq) {
+                    if (btn) { btn.textContent = '↻ Scan Icebergs'; btn.disabled = false; }
+                    return;
+                }
                 if (resp.ok) {
                     const data = await resp.json();
                     if (data && Array.isArray(data.signals) && data.signals.length) {
-                        this.icebergResults = data.signals;
+                        this.icebergResults = data.signals.filter(r => r.market_type === activeMode);
+                        this._icebergCache.set(cacheKey, { ts: Date.now(), rows: this.icebergResults });
                         if (Array.isArray(data.active_zones) && data.active_zones.length) {
                             this.activeChartIcebergZones = data.active_zones;
                             if (this.chart && typeof this.chart.setIcebergZones === 'function') {
@@ -5660,71 +5752,52 @@ class OpenChartApp {
             } catch (e) {}
         }
 
-        // 3. Standalone Parallel Browser Scanner across ALL Indian Indices + Equities AND Crypto Coins
-        const indList = (this.indianMarkets && this.indianMarkets.length ? this.indianMarkets : this.getDefaultIndianMarkets()).slice(0, 14)
-            .filter(m => m.symbol !== 'INDIA VIX');
-        const cryptoPool = (this.cryptoMarkets && this.cryptoMarkets.length ? this.cryptoMarkets : [
-            { symbol: 'BTC_USDT', name: 'BTC / USDT' },
-            { symbol: 'ETH_USDT', name: 'ETH / USDT' },
-            { symbol: 'SOL_USDT', name: 'SOL / USDT' },
-            { symbol: 'XAUT_USDT', name: 'XAUT / USDT' },
-            { symbol: 'PAXG_USDT', name: 'PAXG / USDT' },
-            { symbol: 'XRP_USDT', name: 'XRP / USDT' },
-            { symbol: 'DOGE_USDT', name: 'DOGE / USDT' },
-            { symbol: 'BNB_USDT', name: 'BNB / USDT' },
-            { symbol: 'SUI_USDT', name: 'SUI / USDT' },
-            { symbol: 'NEAR_USDT', name: 'NEAR / USDT' }
-        ]);
-        const priorityKeys = ['BTC', 'ETH', 'SOL', 'XAUT', 'PAXG', 'XRP', 'DOGE', 'BNB', 'SUI', 'PEPE', 'NEAR', 'AVAX'];
-        const chosenCrypto = [];
-        const seenC = new Set();
-        priorityKeys.forEach(k => {
-            const found = cryptoPool.find(m => this.cleanSymbol(m.symbol) === k) || { symbol: `${k}_USDT`, name: `${k} / USDT` };
-            chosenCrypto.push(found);
-            seenC.add(k);
-        });
-        cryptoPool.forEach(m => {
-            const k = this.cleanSymbol(m.symbol);
-            if (!seenC.has(k) && chosenCrypto.length < 14) {
-                chosenCrypto.push(m);
-                seenC.add(k);
-            }
-        });
-
-        const tasks = [
-            ...indList.map(m => ({ symbol: m.symbol, name: m.name, mode: 'ind', basePrice: parseFloat(m.last_price) || 0 })),
-            ...chosenCrypto.map(m => ({ symbol: m.symbol, name: m.name, mode: 'crypto', basePrice: parseFloat(m.last_price) || 0 }))
-        ];
-
-        const allRes = [];
-        const batchSize = 6;
-        for (let i = 0; i < tasks.length; i += batchSize) {
-            const batch = tasks.slice(i, i + batchSize);
-            const settled = await Promise.all(batch.map(async t => {
-                const clean = this.cleanSymbol(t.symbol);
-                let candles = null;
-                const ck = `${t.symbol}_${tf}`;
-                if (this.candleCache && this.candleCache.has(ck)) {
-                    candles = this.candleCache.get(ck);
-                } else if (t.mode === 'ind') {
-                    candles = await this.fetchIndianRelayCandles(clean, tf).catch(() => null);
-                } else {
-                    candles = await this.fetchCryptoCandlesFast(clean, tf, 90).catch(() => null);
-                }
-                if (!candles || candles.length < 25) {
-                    const prevMode = this.marketMode;
-                    candles = this.generateFallbackCandles(t.symbol, t.basePrice || this.getKnownBasePrice(t.symbol));
-                    this.marketMode = prevMode;
-                }
-                const out = this.detectIcebergsClient(t.symbol, t.name, candles, t.mode, null);
-                return out.best;
-            }));
-            settled.forEach(item => { if (item) allRes.push(item); });
+        if (mySeq !== this._icebergScanSeq) {
+            if (btn) { btn.textContent = '↻ Scan Icebergs'; btn.disabled = false; }
+            return;
         }
 
-        allRes.sort((a, b) => (b.confidence - Math.abs(b.dist_pct) * 2) - (a.confidence - Math.abs(a.dist_pct) * 2));
-        this.icebergResults = allRes;
-        this.renderIcebergTable();
+        // 6. Single-wave Parallel Live Fetch (all 10 assets concurrently with tight 1.4s timeout -> <1.5s total)
+        const liveSettled = await Promise.allSettled(tasks.map(async t => {
+            const clean = this.cleanSymbol(t.symbol);
+            const ck = `${t.symbol}_${tf}`;
+            let candles = null;
+            if (clean === activeClean && this.chart?.candles?.length >= 25 && !this.chart.isFallbackData) {
+                candles = this.chart.candles;
+            } else if (this.candleCache && this.candleCache.has(ck)) {
+                candles = this.candleCache.get(ck);
+            } else if (t.mode === 'ind') {
+                candles = await this.fetchIndianRelayCandles(clean, tf).catch(() => null);
+            } else {
+                candles = await this.fetchCryptoCandlesFast(clean, tf, 90, null, 1400).catch(() => null);
+            }
+            if (candles && candles.length >= 25) {
+                if (!this.candleCache) this.candleCache = new Map();
+                this.candleCache.set(ck, candles);
+            } else {
+                const prevM = this.marketMode;
+                candles = this.generateFallbackCandles(t.symbol, t.basePrice || this.getKnownBasePrice(t.symbol));
+                this.marketMode = prevM;
+            }
+            const out = this.detectIcebergsClient(t.symbol, t.name, candles, t.mode, clean === activeClean ? this.latestOrderBook : null);
+            return out.best;
+        }));
+
+        if (mySeq !== this._icebergScanSeq) {
+            if (btn) { btn.textContent = '↻ Scan Icebergs'; btn.disabled = false; }
+            return;
+        }
+
+        const liveRows = [];
+        liveSettled.forEach(s => {
+            if (s.status === 'fulfilled' && s.value) liveRows.push(s.value);
+        });
+        if (liveRows.length) {
+            liveRows.sort((a, b) => (b.confidence - Math.abs(b.dist_pct) * 2) - (a.confidence - Math.abs(a.dist_pct) * 2));
+            this.icebergResults = liveRows;
+            this._icebergCache.set(cacheKey, { ts: Date.now(), rows: liveRows });
+            this.renderIcebergTable();
+        }
 
         if (btn) {
             btn.textContent = '↻ Scan Icebergs';
@@ -5737,19 +5810,18 @@ class OpenChartApp {
         const badge = document.getElementById('badge-icebergs');
         if (!tbody) return;
 
+        const activeMode = this.marketMode === 'ind' ? 'ind' : 'crypto';
         let rows = [];
         if (this.icebergScope === 'active') {
             rows = this.activeChartIcebergZones || [];
         } else {
-            rows = this.icebergResults || [];
-            if (this.icebergScope === 'ind') rows = rows.filter(r => r.market_type === 'ind');
-            else if (this.icebergScope === 'crypto') rows = rows.filter(r => r.market_type === 'crypto');
+            rows = (this.icebergResults || []).filter(r => r.market_type === activeMode);
         }
 
-        if (badge) badge.textContent = (this.icebergResults || []).length || rows.length;
+        if (badge) badge.textContent = rows.length;
 
         if (!rows.length) {
-            tbody.innerHTML = `<tr><td colspan="8" class="empty-table">No Iceberg walls found for this filter yet. Click <b>"↻ Scan Icebergs"</b> to scan all Indian Indices & Crypto.</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="8" class="empty-table">No ${activeMode === 'ind' ? 'Indian Market' : 'Crypto'} Iceberg walls found yet. Click <b>"↻ Scan Icebergs"</b>.</td></tr>`;
             return;
         }
 

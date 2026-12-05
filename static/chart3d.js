@@ -2250,13 +2250,6 @@ class OpenChart3D {
 
     startRenderLoop() {
         const loop = () => {
-            if (!this.isDraggingChart && (Math.abs(this.velocityX) > 0.25 || Math.abs(this.velocityY) > 0.25)) {
-                this.offsetX = Math.max(0, this.offsetX + this.velocityX);
-                this.offsetY += this.velocityY;
-                this.velocityX *= 0.88;
-                this.velocityY *= 0.88;
-                this.autoScale = false;
-            }
             this.render();
             requestAnimationFrame(loop);
         };
@@ -2488,23 +2481,16 @@ class OpenChart3D {
             return;
         }
 
-        // 5. Chart Panning (Free 2D Movement with Velocity Tracking)
+        // 5. Chart Panning (Direct 1:1 Panning — Zero Kinetic Gravity Drift on Release)
         if (this.isDraggingChart) {
-            const nowTs = performance.now();
-            const dt = Math.max(1, nowTs - (this._lastPanTs || nowTs));
-            if (dt < 80) {
-                this.velocityX = Math.max(-45, Math.min(45, (this._lastPanX - this.mousePos.x) * (16 / dt) * 0.55));
-                this.velocityY = Math.max(-45, Math.min(45, (this.mousePos.y - this._lastPanY) * (16 / dt) * 0.55));
-            }
-            this._lastPanX = this.mousePos.x;
-            this._lastPanY = this.mousePos.y;
-            this._lastPanTs = nowTs;
-
+            this.velocityX = 0;
+            this.velocityY = 0;
             const deltaX = this.dragStartX - this.mousePos.x;
             const deltaY = this.mousePos.y - this.dragStartY;
             this.offsetX = Math.max(0, this.initialOffsetX + deltaX);
             this.offsetY = this.initialOffsetY + deltaY;
             this.autoScale = false;
+            this.render();
             return;
         }
 
@@ -2563,6 +2549,8 @@ class OpenChart3D {
         }
         if (this.isDraggingChart) {
             this.isDraggingChart = false;
+            this.velocityX = 0;
+            this.velocityY = 0;
         }
         if (this.draggedLine) {
             const item = this.draggedLine.item;
