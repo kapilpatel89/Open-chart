@@ -84,16 +84,18 @@ class OpenChartApp {
         await this.loadCandles();
         await this.loadPortfolio();
         this.startOrderBookPolling();
+        this.refreshActiveChartIcebergs();
 
         // 5. Connect Real-time WebSocket & Tick Engines
         this.connectWebSocket();
         this.startWatchdog();
         this.startIndianMarketTickEngine();
 
-        // 6. Run default Pine Script
+        // 6. Run default Pine Script & auto-populate Iceberg Detector across all Indices + Crypto
         setTimeout(() => {
             this.pineIDE.executeScript(this.currentPair, this.currentInterval);
-        }, 600);
+            this.runIcebergScan(true);
+        }, 650);
     }
 
     bindEvents() {
@@ -104,6 +106,7 @@ class OpenChartApp {
         this.setupTrendingModal();
         this.setupKotakModal();
         this.setupStrategyScanner();
+        this.setupIcebergDetector();
 
         const coinSelect = document.getElementById('coin-select');
         if (coinSelect) {
@@ -2915,6 +2918,7 @@ class OpenChartApp {
                 this.recalculateTpSlPreviews();
                 this.applyQuickIndicators();
                 this.renderPaneTrendBar(0);
+                this.refreshActiveChartIcebergs();
                 if (!isFallback) {
                     this.prefetchAdjacentTimeframes(reqPair, reqInterval);
                 }
@@ -4294,32 +4298,69 @@ class OpenChartApp {
     }
 
     async fetchOrderBook() {
-        try {
-            const resp = await fetch(`/api/orderbook?pair=${encodeURIComponent(this.currentPair)}`);
-            if (resp.ok) {
-                const ob = await resp.json();
-                if (ob && ob.bids && ob.asks && (ob.bids.length > 0 || ob.asks.length > 0)) {
+        if (this._isBackendUsable()) {
+            try {
+                const ctrl = new AbortController();
+                const tm = setTimeout(() => ctrl.abort(), 1800);
+                const resp = await fetch(`/api/orderbook?pair=${encodeURIComponent(this.currentPair)}`, { signal: ctrl.signal });
+                clearTimeout(tm);
+                if (resp.ok) {
+                    const ob = await resp.json();
+                    if (ob && ob.bids && ob.asks && (ob.bids.length > 0 || ob.asks.length > 0)) {
+                        this.latestOrderBook = { pair: this.currentPair, bids: ob.bids, asks: ob.asks };
+                        this.renderOrderBook(ob);
+                        return;
+                    }
+                }
+            } catch (e) {}
+        }
+
+        // Direct Exchange Level-2 Depth Fallback for Crypto (GitHub Pages / Standalone)
+        if (this.marketMode !== 'ind') {
+            const sym = `${this.getCleanSymbol()}USDT`;
+            try {
+                const ctrl = new AbortController();
+                const tm = setTimeout(() => ctrl.abort(), 1600);
+                const ob = await Promise.any([
+                    fetch(`https://api.binance.com/api/v3/depth?symbol=${sym}&limit=15`, { signal: ctrl.signal })
+                        .then(r => r.ok ? r.json() : Promise.reject())
+                        .then(d => (d?.bids?.length ? {
+                            bids: d.bids.map(x => [parseFloat(x[0]), parseFloat(x[1])]),
+                            asks: d.asks.map(x => [parseFloat(x[0]), parseFloat(x[1])])
+                        } : Promise.reject())),
+                    fetch(`https://api.bitget.com/api/v2/spot/market/orderbook?symbol=${sym}&limit=15`, { signal: ctrl.signal })
+                        .then(r => r.ok ? r.json() : Promise.reject())
+                        .then(j => (j?.data?.bids?.length ? {
+                            bids: j.data.bids.map(x => [parseFloat(x[0]), parseFloat(x[1])]),
+                            asks: j.data.asks.map(x => [parseFloat(x[0]), parseFloat(x[1])])
+                        } : Promise.reject()))
+                ]);
+                clearTimeout(tm);
+                if (ob && ob.bids && ob.bids.length) {
+                    this.latestOrderBook = { pair: this.currentPair, bids: ob.bids, asks: ob.asks };
                     this.renderOrderBook(ob);
                     return;
                 }
-            }
-        } catch (e) {}
+            } catch (e) {}
+        }
 
-        // Fallback realistic Level-2 Order Book (GitHub Pages / Standalone / Offline)
+        // Synthetic L2 Depth fallback (when offline or NSE/BSE closed)
         const curPrice = this.getCurrentPrice();
         if (curPrice > 0) {
-            const spreadStep = Math.max(0.05, curPrice * 0.0003);
+            const spreadStep = Math.max(0.0001, curPrice * 0.0003);
+            const prec = curPrice >= 100 ? 2 : (curPrice >= 1 ? 3 : 6);
             const bids = [];
             const asks = [];
             for (let i = 0; i < 8; i++) {
-                const bp = parseFloat((curPrice - (i + 1) * spreadStep).toFixed(2));
+                const bp = parseFloat((curPrice - (i + 1) * spreadStep).toFixed(prec));
                 const bq = parseFloat((Math.floor(Math.random() * 450 + 60)).toFixed(0));
                 bids.push([bp, bq]);
 
-                const ap = parseFloat((curPrice + (i + 1) * spreadStep).toFixed(2));
+                const ap = parseFloat((curPrice + (i + 1) * spreadStep).toFixed(prec));
                 const aq = parseFloat((Math.floor(Math.random() * 450 + 60)).toFixed(0));
                 asks.push([ap, aq]);
             }
+            this.latestOrderBook = { pair: this.currentPair, bids, asks };
             this.renderOrderBook({ bids, asks });
         }
     }
@@ -5288,6 +5329,557 @@ class OpenChartApp {
                 }
             } catch (e) {}
         }, 2800);
+    }
+
+    /* =========================================================================
+       INSTITUTIONAL ICEBERG ORDER & ABSORPTION DETECTOR (INDICES + CRYPTO)
+       ========================================================================= */
+    setupIcebergDetector() {
+        this.icebergScope = 'all';
+        this.icebergResults = [];
+        this.activeChartIcebergZones = [];
+        this.showIcebergZonesOverlay = true;
+
+        const topToggle = document.getElementById('btn-toggle-iceberg');
+        if (topToggle) {
+            topToggle.addEventListener('click', () => {
+                const dock = document.getElementById('bottom-dock');
+                if (!dock) return;
+                const isIceTabActive = document.getElementById('dock-iceberg')?.classList.contains('active');
+                if (dock.classList.contains('hidden')) {
+                    dock.classList.remove('hidden', 'collapsed');
+                    document.querySelector('[data-dock="dock-iceberg"]')?.click();
+                    this.runIcebergScan(true);
+                } else if (!isIceTabActive) {
+                    dock.classList.remove('collapsed');
+                    document.querySelector('[data-dock="dock-iceberg"]')?.click();
+                } else {
+                    dock.classList.add('hidden');
+                }
+                setTimeout(() => this.chart && this.chart.resize(), 150);
+            });
+        }
+
+        const scopeTabs = document.getElementById('iceberg-scope-tabs');
+        if (scopeTabs) {
+            scopeTabs.querySelectorAll('.ice-filter-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    scopeTabs.querySelectorAll('.ice-filter-btn').forEach(b => b.classList.remove('active'));
+                    btn.classList.add('active');
+                    this.icebergScope = btn.dataset.scope || 'all';
+                    this.renderIcebergTable();
+                });
+            });
+        }
+
+        const overlayChk = document.getElementById('check-iceberg-overlay');
+        if (overlayChk) {
+            overlayChk.addEventListener('change', (e) => {
+                this.showIcebergZonesOverlay = e.target.checked;
+                if (this.chart && typeof this.chart.setIcebergZones === 'function') {
+                    this.chart.setIcebergZones(this.activeChartIcebergZones, this.showIcebergZonesOverlay);
+                }
+            });
+        }
+
+        const tfSel = document.getElementById('iceberg-tf-select');
+        if (tfSel) {
+            tfSel.addEventListener('change', () => this.runIcebergScan(false));
+        }
+
+        const scanBtn = document.getElementById('btn-scan-icebergs');
+        if (scanBtn) {
+            scanBtn.addEventListener('click', () => this.runIcebergScan(false));
+        }
+    }
+
+    detectIcebergsClient(symbol, displayName, candles, marketType = 'crypto', orderbook = null) {
+        if (!candles || candles.length < 20) return { best: null, zones: [] };
+        const n = candles.length;
+        const closes = candles.map(c => +c.close);
+        const opens = candles.map(c => +c.open);
+        const highs = candles.map(c => +c.high);
+        const lows = candles.map(c => +c.low);
+        const vols = candles.map(c => Math.max(0, +(c.volume || 0)));
+        const times = candles.map(c => c.time);
+        const curP = closes[n - 1];
+        if (!curP || curP <= 0) return { best: null, zones: [] };
+
+        const atrArr = ClientPineEngine.calculateATR(highs, lows, closes, 14);
+        const curAtr = (atrArr[n - 1] && atrArr[n - 1] > 0) ? atrArr[n - 1] : curP * 0.008;
+
+        let cumPV = 0, cumV = 0;
+        for (let k = Math.max(0, n - 45); k < n; k++) {
+            const tp = (highs[k] + lows[k] + closes[k]) / 3;
+            const v = Math.max(1, vols[k]);
+            cumPV += tp * v;
+            cumV += v;
+        }
+        const vwapVal = cumV > 0 ? cumPV / cumV : curP;
+
+        const indSpec = (this.indianMarkets || this.getDefaultIndianMarkets()).find(
+            x => this.cleanSymbol(x.symbol) === this.cleanSymbol(symbol)
+        );
+        const buildOpt = (isCall) => {
+            if (marketType !== 'ind') return null;
+            const clean = this.cleanSymbol(symbol);
+            const step = (clean === 'BANKNIFTY' || clean === 'SENSEX' || clean === 'BANKEX')
+                ? 100
+                : (clean === 'NIFTY' || clean === 'FINNIFTY' ? 50 : (curP > 1000 ? 20 : 5));
+            const strike = Math.round(curP / step) * step;
+            const optType = isCall ? 'CE' : 'PE';
+            const g = this.calcOptionGreeks(curP, strike, 4, 0.15, 0.07);
+            const ltp = parseFloat(Math.max(1, (optType === 'CE' ? g.call.price : g.put.price)).toFixed(2));
+            return {
+                contract: `${clean} ${strike} ${optType}`,
+                strike,
+                type: optType,
+                ltp,
+                tp: parseFloat((ltp + Math.max(12, ltp * 0.28)).toFixed(2)),
+                sl: parseFloat(Math.max(0.5, ltp - Math.max(8, ltp * 0.14)).toFixed(2))
+            };
+        };
+
+        const detected = [];
+        const startIdx = Math.max(15, n - 35);
+
+        for (let i = startIdx; i < n; i++) {
+            let sumV = 0, sumR = 0, cnt = 0;
+            for (let j = Math.max(0, i - 20); j < i; j++) {
+                sumV += vols[j];
+                sumR += (highs[j] - lows[j]);
+                cnt++;
+            }
+            const avgV = cnt ? sumV / cnt : 1;
+            const avgR = cnt ? sumR / cnt : (curAtr || 1);
+
+            const vRatio = avgV > 0 ? (vols[i] / avgV) : 1;
+            const rng = Math.max(1e-10, highs[i] - lows[i]);
+            const rRatio = avgR > 0 ? (rng / avgR) : 1;
+            const body = Math.abs(closes[i] - opens[i]);
+            const bodyRatio = body / rng;
+            const lwRatio = (Math.min(opens[i], closes[i]) - lows[i]) / rng;
+            const uwRatio = (highs[i] - Math.max(opens[i], closes[i])) / rng;
+
+            const isAbs = (vRatio >= 1.38 && (bodyRatio <= 0.58 || rRatio <= 1.15 || Math.max(lwRatio, uwRatio) >= 0.42));
+            if (!isAbs && i < n - 3) continue;
+
+            const bidScore = (vRatio * 24) + (lwRatio * 42) + ((1 - bodyRatio) * 18) + (closes[i] >= opens[i] ? 10 : 0);
+            const askScore = (vRatio * 24) + (uwRatio * 42) + ((1 - bodyRatio) * 18) + (closes[i] <= opens[i] ? 10 : 0);
+            const isCall = bidScore >= askScore;
+
+            const icePrice = isCall
+                ? (lows[i] + Math.min(opens[i], closes[i])) / 2
+                : (highs[i] + Math.max(opens[i], closes[i])) / 2;
+            const distPct = icePrice > 0 ? ((curP - icePrice) / icePrice) * 100 : 0;
+            const recencyBonus = Math.max(0, 12 - (n - 1 - i) * 0.4);
+            const conf = Math.min(97, Math.max(54, Math.round((isCall ? bidScore : askScore) + recencyBonus)));
+
+            let stopLoss, target, rrVal;
+            if (isCall) {
+                stopLoss = Math.max(1e-9, icePrice - curAtr * 0.65);
+                const risk = Math.max(curAtr * 0.8, curP - stopLoss);
+                target = curP + Math.max(curAtr * 2.2, risk * 2.25);
+                rrVal = (target - curP) / Math.max(1e-9, curP - stopLoss);
+            } else {
+                stopLoss = icePrice + curAtr * 0.65;
+                const risk = Math.max(curAtr * 0.8, stopLoss - curP);
+                target = Math.max(1e-9, curP - Math.max(curAtr * 2.2, risk * 2.25));
+                rrVal = (curP - target) / Math.max(1e-9, stopLoss - curP);
+            }
+
+            const zoneStatus = Math.abs(distPct) <= 0.45
+                ? 'RETESTING WALL'
+                : ((isCall && curP > icePrice) || (!isCall && curP < icePrice)
+                    ? (isCall ? 'DEFENDED FLOOR' : 'DEFENDED CEILING')
+                    : 'SWEPT / ACTIVE');
+
+            detected.push({
+                symbol,
+                display_name: displayName || (indSpec ? indSpec.name : symbol),
+                market_type: marketType,
+                iceberg_type: isCall ? 'BID ICEBERG (BUY WALL)' : 'ASK ICEBERG (SELL WALL)',
+                source: 'OHLCV Absorption',
+                signal: isCall ? 'CALL' : 'PUT',
+                action: isCall ? 'BUY CALL' : 'BUY PUT',
+                iceberg_price: icePrice,
+                spot_price: curP,
+                vwap: vwapVal,
+                dist_pct: parseFloat(distPct.toFixed(2)),
+                vol_ratio: parseFloat(vRatio.toFixed(2)),
+                absorption_pct: Math.min(99, Math.max(45, Math.round((1 - bodyRatio * 0.6) * 100))),
+                confidence: conf,
+                status: zoneStatus,
+                entry: curP,
+                target,
+                stop_loss: stopLoss,
+                rr: `${Math.max(1.2, Math.min(5.0, rrVal)).toFixed(1)} : 1`,
+                reason: `${vRatio.toFixed(1)}x Vol absorbed (${isCall ? 'lower' : 'upper'} wick defense)`,
+                time: times[i],
+                bars_ago: n - 1 - i,
+                option_rec: buildOpt(isCall)
+            });
+        }
+
+        // L2 Orderbook cluster detection if available for active asset
+        if (orderbook && Array.isArray(orderbook.bids) && Array.isArray(orderbook.asks)) {
+            [['bids', true], ['asks', false]].forEach(([sideKey, isCall]) => {
+                const levels = orderbook[sideKey] || [];
+                if (levels.length < 4) return;
+                const qtys = levels.map(l => +l[1]).filter(q => q > 0).sort((a, b) => a - b);
+                const medQ = qtys[Math.floor(qtys.length / 2)] || 1;
+                const bestLv = levels.reduce((acc, cur) => (+cur[1] > +acc[1] ? cur : acc), levels[0]);
+                const wallP = +bestLv[0], wallQ = +bestLv[1];
+                if (medQ > 0 && wallP > 0 && Math.abs(wallP - curP) / curP <= 0.035) {
+                    const mult = wallQ / medQ;
+                    if (mult >= 1.9) {
+                        const sl = isCall ? Math.max(1e-9, wallP - curAtr * 0.7) : (wallP + curAtr * 0.7);
+                        const tp = isCall ? curP + Math.max(curAtr * 2.3, Math.abs(curP - sl) * 2.2) : Math.max(1e-9, curP - Math.max(curAtr * 2.3, Math.abs(sl - curP) * 2.2));
+                        detected.push({
+                            symbol,
+                            display_name: displayName || symbol,
+                            market_type: marketType,
+                            iceberg_type: isCall ? 'L2 BID WALL (CALL)' : 'L2 ASK WALL (PUT)',
+                            source: 'L2 Orderbook Depth',
+                            signal: isCall ? 'CALL' : 'PUT',
+                            action: isCall ? 'BUY CALL' : 'BUY PUT',
+                            iceberg_price: wallP,
+                            spot_price: curP,
+                            vwap: vwapVal,
+                            dist_pct: parseFloat((((curP - wallP) / wallP) * 100).toFixed(2)),
+                            vol_ratio: parseFloat(mult.toFixed(2)),
+                            absorption_pct: Math.min(98, Math.round(60 + mult * 6)),
+                            confidence: Math.min(96, Math.round(66 + mult * 6)),
+                            status: Math.abs(curP - wallP) / wallP <= 0.008 ? 'LIVE L2 WALL' : 'RESTING CLUSTER',
+                            entry: curP,
+                            target: tp,
+                            stop_loss: sl,
+                            rr: '2.2 : 1',
+                            reason: `L2 Depth Cluster ${mult.toFixed(1)}x avg size resting`,
+                            time: times[n - 1],
+                            bars_ago: 0,
+                            option_rec: buildOpt(isCall)
+                        });
+                    }
+                }
+            });
+        }
+
+        detected.sort((a, b) => (b.confidence - Math.min(20, Math.abs(b.dist_pct) * 4) - b.bars_ago * 0.4) - (a.confidence - Math.min(20, Math.abs(a.dist_pct) * 4) - a.bars_ago * 0.4));
+
+        const unique = [];
+        for (const z of detected) {
+            if (unique.some(u => u.signal === z.signal && Math.abs(z.iceberg_price - u.iceberg_price) / Math.max(1e-9, u.iceberg_price) < 0.0025)) {
+                continue;
+            }
+            unique.push(z);
+            if (unique.length >= 5) break;
+        }
+        return { best: unique[0] || null, zones: unique };
+    }
+
+    refreshActiveChartIcebergs() {
+        if (!this.chart || !this.chart.candles || this.chart.candles.length < 20) return;
+        const clean = this.getCleanSymbol();
+        const ob = (this.latestOrderBook && this.cleanSymbol(this.latestOrderBook.pair) === clean) ? this.latestOrderBook : null;
+        const mktItem = (this.markets || []).find(m => this.cleanSymbol(m.symbol) === clean);
+        const disp = mktItem?.name || clean;
+        const out = this.detectIcebergsClient(this.currentPair, disp, this.chart.candles, this.marketMode, ob);
+        this.activeChartIcebergZones = out.zones || [];
+
+        if (typeof this.chart.setIcebergZones === 'function') {
+            this.chart.setIcebergZones(this.activeChartIcebergZones, this.showIcebergZonesOverlay !== false);
+        }
+
+        const bannerEl = document.getElementById('iceberg-active-banner');
+        if (bannerEl) {
+            const top = out.best;
+            if (top) {
+                const isCall = top.signal === 'CALL';
+                const curS = this.marketMode === 'ind' ? '₹' : '$';
+                const fmt = (v) => {
+                    if (!isFinite(v)) return '--';
+                    if (Math.abs(v) >= 1000) return v.toLocaleString(this.marketMode === 'ind' ? 'en-IN' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    if (Math.abs(v) >= 1) return v.toFixed(2);
+                    if (Math.abs(v) >= 0.01) return v.toFixed(4);
+                    return v.toFixed(8);
+                };
+                const optTxt = top.option_rec ? ` · ⚡ <b>${top.option_rec.contract}</b> @ ₹${top.option_rec.ltp}` : '';
+                bannerEl.innerHTML = `
+                    <span>📍 <b>${clean}</b> Iceberg @ <b style="color:#38bdf8">${curS}${fmt(top.iceberg_price)}</b></span>
+                    <span class="signal-pill ${isCall ? 'call' : 'put'}" style="padding:1px 6px;font-size:10px;">${isCall ? '🟢 BUY CALL' : '🔴 BUY PUT'} (${top.confidence}%)</span>
+                    <span class="ice-profit-plan">TP: <b class="bullish">${curS}${fmt(top.target)}</b> · SL: <b class="bearish">${curS}${fmt(top.stop_loss)}</b>${optTxt}</span>
+                `;
+            } else {
+                bannerEl.innerHTML = `<span class="ice-banner-label">📍 ${clean} — Monitoring live absorption walls...</span>`;
+            }
+        }
+
+        if (this.icebergScope === 'active') {
+            this.renderIcebergTable();
+        }
+    }
+
+    async runIcebergScan(silent = false) {
+        const btn = document.getElementById('btn-scan-icebergs');
+        if (btn && !silent) {
+            btn.textContent = '⏳ Scanning...';
+            btn.disabled = true;
+        }
+        const tf = document.getElementById('iceberg-tf-select')?.value || this.currentInterval || '15m';
+
+        // 1. Always refresh active open chart first for instant feedback
+        this.refreshActiveChartIcebergs();
+
+        // 2. Try fast backend Iceberg scanner if server online
+        if (this._isBackendUsable()) {
+            try {
+                const ctrl = new AbortController();
+                const tm = setTimeout(() => ctrl.abort(), 7000);
+                const resp = await fetch(`/api/iceberg/scan?scope=all&interval=${tf}&pair=${encodeURIComponent(this.currentPair)}`, { signal: ctrl.signal });
+                clearTimeout(tm);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (data && Array.isArray(data.signals) && data.signals.length) {
+                        this.icebergResults = data.signals;
+                        if (Array.isArray(data.active_zones) && data.active_zones.length) {
+                            this.activeChartIcebergZones = data.active_zones;
+                            if (this.chart && typeof this.chart.setIcebergZones === 'function') {
+                                this.chart.setIcebergZones(this.activeChartIcebergZones, this.showIcebergZonesOverlay !== false);
+                            }
+                        }
+                        this.renderIcebergTable();
+                        if (btn) { btn.textContent = '↻ Scan Icebergs'; btn.disabled = false; }
+                        return;
+                    }
+                }
+            } catch (e) {}
+        }
+
+        // 3. Standalone Parallel Browser Scanner across ALL Indian Indices + Equities AND Crypto Coins
+        const indList = (this.indianMarkets && this.indianMarkets.length ? this.indianMarkets : this.getDefaultIndianMarkets()).slice(0, 14)
+            .filter(m => m.symbol !== 'INDIA VIX');
+        const cryptoPool = (this.cryptoMarkets && this.cryptoMarkets.length ? this.cryptoMarkets : [
+            { symbol: 'BTC_USDT', name: 'BTC / USDT' },
+            { symbol: 'ETH_USDT', name: 'ETH / USDT' },
+            { symbol: 'SOL_USDT', name: 'SOL / USDT' },
+            { symbol: 'XAUT_USDT', name: 'XAUT / USDT' },
+            { symbol: 'PAXG_USDT', name: 'PAXG / USDT' },
+            { symbol: 'XRP_USDT', name: 'XRP / USDT' },
+            { symbol: 'DOGE_USDT', name: 'DOGE / USDT' },
+            { symbol: 'BNB_USDT', name: 'BNB / USDT' },
+            { symbol: 'SUI_USDT', name: 'SUI / USDT' },
+            { symbol: 'NEAR_USDT', name: 'NEAR / USDT' }
+        ]);
+        const priorityKeys = ['BTC', 'ETH', 'SOL', 'XAUT', 'PAXG', 'XRP', 'DOGE', 'BNB', 'SUI', 'PEPE', 'NEAR', 'AVAX'];
+        const chosenCrypto = [];
+        const seenC = new Set();
+        priorityKeys.forEach(k => {
+            const found = cryptoPool.find(m => this.cleanSymbol(m.symbol) === k) || { symbol: `${k}_USDT`, name: `${k} / USDT` };
+            chosenCrypto.push(found);
+            seenC.add(k);
+        });
+        cryptoPool.forEach(m => {
+            const k = this.cleanSymbol(m.symbol);
+            if (!seenC.has(k) && chosenCrypto.length < 14) {
+                chosenCrypto.push(m);
+                seenC.add(k);
+            }
+        });
+
+        const tasks = [
+            ...indList.map(m => ({ symbol: m.symbol, name: m.name, mode: 'ind', basePrice: parseFloat(m.last_price) || 0 })),
+            ...chosenCrypto.map(m => ({ symbol: m.symbol, name: m.name, mode: 'crypto', basePrice: parseFloat(m.last_price) || 0 }))
+        ];
+
+        const allRes = [];
+        const batchSize = 6;
+        for (let i = 0; i < tasks.length; i += batchSize) {
+            const batch = tasks.slice(i, i + batchSize);
+            const settled = await Promise.all(batch.map(async t => {
+                const clean = this.cleanSymbol(t.symbol);
+                let candles = null;
+                const ck = `${t.symbol}_${tf}`;
+                if (this.candleCache && this.candleCache.has(ck)) {
+                    candles = this.candleCache.get(ck);
+                } else if (t.mode === 'ind') {
+                    candles = await this.fetchIndianRelayCandles(clean, tf).catch(() => null);
+                } else {
+                    candles = await this.fetchCryptoCandlesFast(clean, tf, 90).catch(() => null);
+                }
+                if (!candles || candles.length < 25) {
+                    const prevMode = this.marketMode;
+                    candles = this.generateFallbackCandles(t.symbol, t.basePrice || this.getKnownBasePrice(t.symbol));
+                    this.marketMode = prevMode;
+                }
+                const out = this.detectIcebergsClient(t.symbol, t.name, candles, t.mode, null);
+                return out.best;
+            }));
+            settled.forEach(item => { if (item) allRes.push(item); });
+        }
+
+        allRes.sort((a, b) => (b.confidence - Math.abs(b.dist_pct) * 2) - (a.confidence - Math.abs(a.dist_pct) * 2));
+        this.icebergResults = allRes;
+        this.renderIcebergTable();
+
+        if (btn) {
+            btn.textContent = '↻ Scan Icebergs';
+            btn.disabled = false;
+        }
+    }
+
+    renderIcebergTable() {
+        const tbody = document.getElementById('iceberg-tbody');
+        const badge = document.getElementById('badge-icebergs');
+        if (!tbody) return;
+
+        let rows = [];
+        if (this.icebergScope === 'active') {
+            rows = this.activeChartIcebergZones || [];
+        } else {
+            rows = this.icebergResults || [];
+            if (this.icebergScope === 'ind') rows = rows.filter(r => r.market_type === 'ind');
+            else if (this.icebergScope === 'crypto') rows = rows.filter(r => r.market_type === 'crypto');
+        }
+
+        if (badge) badge.textContent = (this.icebergResults || []).length || rows.length;
+
+        if (!rows.length) {
+            tbody.innerHTML = `<tr><td colspan="8" class="empty-table">No Iceberg walls found for this filter yet. Click <b>"↻ Scan Icebergs"</b> to scan all Indian Indices & Crypto.</td></tr>`;
+            return;
+        }
+
+        const fmtAsset = (v, isInd) => {
+            if (!isFinite(v) || v <= 0) return '0.00';
+            if (Math.abs(v) >= 1000) return v.toLocaleString(isInd ? 'en-IN' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            if (Math.abs(v) >= 1) return v.toFixed(2);
+            if (Math.abs(v) >= 0.01) return v.toFixed(4);
+            if (Math.abs(v) >= 0.0001) return v.toFixed(6);
+            return v.toFixed(8);
+        };
+
+        tbody.innerHTML = rows.map(item => {
+            const isInd = item.market_type === 'ind';
+            const curS = isInd ? '₹' : '$';
+            const isCall = item.signal === 'CALL';
+            const clean = this.cleanSymbol(item.symbol);
+            let subName = (item.display_name || '').trim();
+            if (!subName || subName.toUpperCase() === clean || subName.toUpperCase().startsWith(clean + ' /') || subName.toUpperCase().startsWith(clean + '/')) {
+                subName = isInd ? 'NSE / BSE' : 'USDT Pair';
+            }
+
+            const distSign = item.dist_pct >= 0 ? '+' : '';
+            const nearTag = Math.abs(item.dist_pct) <= 0.45 ? '⚡ AT WALL' : `${distSign}${item.dist_pct}%`;
+            const optHtml = item.option_rec
+                ? `<div class="opt-strike-hint">⚡ ${item.option_rec.contract} @ ₹${item.option_rec.ltp}</div>`
+                : '';
+
+            return `
+                <tr>
+                    <td>
+                        <div class="trend-name-group">
+                            <span><b>${clean}</b><span class="ice-mkt-tag ${isInd ? 'ind' : ''}">${isInd ? 'IND' : 'CRYPTO'}</span></span>
+                            <span class="trend-sector-sub">${subName}</span>
+                        </div>
+                    </td>
+                    <td>
+                        <span class="ice-wall-badge ${isCall ? 'bid' : 'ask'}">🧊 ${item.iceberg_type}</span>
+                        <div class="ice-reason-sub" title="${item.reason || ''}">${item.status || ''} · ${item.reason || ''}</div>
+                    </td>
+                    <td class="text-right">
+                        <b style="color:#38bdf8;font-family:var(--font-mono)">${curS}${fmtAsset(item.iceberg_price, isInd)}</b>
+                        <div class="ice-dist-pill">VWAP ${curS}${fmtAsset(item.vwap || item.spot_price, isInd)}</div>
+                    </td>
+                    <td class="text-right">
+                        <b style="font-family:var(--font-mono)">${curS}${fmtAsset(item.spot_price, isInd)}</b>
+                        <div class="ice-dist-pill" style="color:${Math.abs(item.dist_pct) <= 0.45 ? '#ffb300' : '#94a3b8'}">${nearTag}</div>
+                    </td>
+                    <td>
+                        <span class="signal-pill ${isCall ? 'call' : 'put'}">${isCall ? '🟢 BUY CALL' : '🔴 BUY PUT'}</span>
+                        ${optHtml}
+                    </td>
+                    <td class="text-center">
+                        <span class="conf-badge ${item.confidence >= 75 ? 'high' : ''}">${item.confidence}%</span>
+                        <div class="ice-dist-pill">${item.vol_ratio}x Vol · ${item.absorption_pct || 70}% Abs</div>
+                    </td>
+                    <td>
+                        <div class="ice-profit-plan">
+                            <div>Ent: <b>${curS}${fmtAsset(item.entry, isInd)}</b> · R:R <b>${item.rr}</b></div>
+                            <div>TP: <b class="bullish">${curS}${fmtAsset(item.target, isInd)}</b> · SL: <b class="bearish">${curS}${fmtAsset(item.stop_loss, isInd)}</b></div>
+                        </div>
+                    </td>
+                    <td class="text-center">
+                        <div class="scanner-actions-cell">
+                            <button class="btn-open-chart btn-ice-chart" data-sym="${item.symbol}" data-mode="${item.market_type}">📈 Chart</button>
+                            <button class="btn-opt-quick-buy ${isCall ? 'buy-ce' : 'buy-pe'} btn-ice-trade"
+                                data-sym="${item.symbol}" data-mode="${item.market_type}" data-signal="${item.signal}"
+                                data-price="${item.entry}" data-tp="${item.target}" data-sl="${item.stop_loss}"
+                                data-contract="${item.option_rec ? item.option_rec.contract : ''}"
+                                data-optltp="${item.option_rec ? item.option_rec.ltp : 0}"
+                                data-opttp="${item.option_rec ? item.option_rec.tp : 0}"
+                                data-optsl="${item.option_rec ? item.option_rec.sl : 0}">
+                                ⚡ ${isCall ? 'CALL' : 'PUT'}
+                            </button>
+                        </div>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+
+        tbody.querySelectorAll('.btn-ice-chart').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const sym = btn.dataset.sym;
+                const mMode = btn.dataset.mode || 'crypto';
+                if (mMode !== this.marketMode) {
+                    await this.setMarketMode(mMode);
+                }
+                this.currentPair = sym;
+                window.currentPair = sym;
+                await this.onMarketChange();
+            });
+        });
+
+        tbody.querySelectorAll('.btn-ice-trade').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const mMode = btn.dataset.mode || 'crypto';
+                if (mMode !== this.marketMode) {
+                    await this.setMarketMode(mMode);
+                }
+                const sym = btn.dataset.sym;
+                const isCall = btn.dataset.signal === 'CALL';
+                const contract = btn.dataset.contract;
+                const optLtp = parseFloat(btn.dataset.optltp || '0');
+                if (mMode === 'ind' && contract && optLtp > 0) {
+                    const tp = parseFloat(btn.dataset.opttp || (optLtp * 1.25).toFixed(2));
+                    const sl = parseFloat(btn.dataset.optsl || (optLtp * 0.85).toFixed(2));
+                    await this.placeOrder({
+                        symbol: contract,
+                        side: 'buy',
+                        order_type: 'market',
+                        quantity: 50,
+                        price: optLtp,
+                        take_profit: tp,
+                        stop_loss: sl,
+                        source: 'iceberg_detector'
+                    });
+                } else {
+                    const ent = parseFloat(btn.dataset.price || '0');
+                    const tp = parseFloat(btn.dataset.tp || '0');
+                    const sl = parseFloat(btn.dataset.sl || '0');
+                    const qty = parseFloat(document.getElementById('cqt-qty')?.value) || (mMode === 'ind' ? 50 : 0.1);
+                    await this.placeOrder({
+                        symbol: sym,
+                        side: isCall ? 'buy' : 'sell',
+                        order_type: 'market',
+                        quantity: qty,
+                        price: ent,
+                        take_profit: tp,
+                        stop_loss: sl,
+                        source: 'iceberg_detector'
+                    });
+                }
+            });
+        });
     }
 }
 

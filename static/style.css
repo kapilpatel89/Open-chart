@@ -458,7 +458,7 @@ body {
 .main-workspace {
     display: flex;
     flex: 1;
-    height: calc(100vh - 52px - 260px); /* Leaves space for bottom dock */
+    min-height: 52vh;
     position: relative;
     overflow: hidden;
 }
@@ -1146,12 +1146,13 @@ body {
 
 /* --- BOTTOM DOCK --- */
 .bottom-dock {
-    height: 260px;
+    height: 248px;
+    flex-shrink: 0;
     background: var(--bg-surface);
     border-top: 1px solid var(--border-color);
     display: flex;
     flex-direction: column;
-    transition: height 0.3s ease;
+    transition: height 0.25s ease;
     z-index: 30;
 }
 
@@ -3195,6 +3196,188 @@ canvas {
         width: 44px;
         font-size: 10px;
     }
+    .bottom-dock {
+        height: 38vh;
+        max-height: 280px;
+    }
+    .iceberg-toolbar {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
 }
 
+/* --- INSTITUTIONAL ICEBERG DETECTOR PANEL --- */
+.btn-iceberg-glow {
+    border-color: rgba(56, 189, 248, 0.45) !important;
+    color: #38bdf8 !important;
+}
+.btn-iceberg-glow:hover, .btn-iceberg-glow.active {
+    background: rgba(56, 189, 248, 0.14) !important;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
+}
+
+.iceberg-panel {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-surface);
+}
+
+.iceberg-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 12px;
+    background: rgba(12, 16, 26, 0.96);
+    border-bottom: 1px solid var(--border-color);
+    flex-shrink: 0;
+    overflow-x: auto;
+}
+
+.iceberg-scope-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.ice-filter-btn {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    padding: 3px 9px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.ice-filter-btn.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #38bdf8;
+}
+
+.iceberg-active-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 11px;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.iceberg-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.ice-overlay-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: #cbd5e1;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.ice-tf-select {
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    padding: 3px 6px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+}
+
+.btn-ice-scan {
+    padding: 4px 10px !important;
+    font-size: 11px !important;
+    white-space: nowrap;
+}
+
+.iceberg-table-wrap {
+    flex: 1;
+    overflow: auto;
+    min-height: 0;
+}
+
+.iceberg-table th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: #0d121d;
+    font-size: 10px;
+    letter-spacing: 0.4px;
+    padding: 6px 8px;
+}
+
+.iceberg-table td {
+    padding: 6px 8px;
+    font-size: 11.5px;
+    vertical-align: middle;
+}
+
+.ice-wall-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+.ice-wall-badge.bid { background: rgba(0, 230, 118, 0.13); color: #00e676; border: 1px solid rgba(0, 230, 118, 0.32); }
+.ice-wall-badge.ask { background: rgba(255, 23, 68, 0.13); color: #ff4d6d; border: 1px solid rgba(255, 23, 68, 0.32); }
+
+.ice-reason-sub {
+    font-size: 10px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+    max-width: 240px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ice-profit-plan {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+}
+
+.ice-dist-pill {
+    font-size: 10px;
+    color: #94a3b8;
+    font-family: var(--font-mono);
+}
+
+.ice-mkt-tag {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: rgba(56, 189, 248, 0.14);
+    color: #38bdf8;
+    margin-left: 4px;
+}
+.ice-mkt-tag.ind {
+    background: rgba(255, 179, 0, 0.16);
+    color: #ffb300;
+}
 

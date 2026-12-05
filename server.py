@@ -21,6 +21,7 @@ from pine_engine import PineEngine
 from indian_market import indian_market, INDIAN_INDICES
 from kotak_client import kotak_client
 from strategy_scanner import scan_markets
+from iceberg_detector import scan_all_icebergs, detect_icebergs_for_candles
 
 app = FastAPI(title="Open Chart - 3D Trading Terminal", version="2.0.0")
 
@@ -162,6 +163,11 @@ async def get_indian_candles(symbol: str = "NIFTY", interval: str = "1h", limit:
 async def run_strategy_scanner(mode: str = "crypto", interval: str = "15m", limit: int = 25):
     """Scan Crypto or Indian markets across 5 strategies and return ranked CALL/PUT recommendations."""
     return await asyncio.to_thread(scan_markets, feed, mode, interval, limit)
+
+@app.get("/api/iceberg/scan")
+async def run_iceberg_scanner(scope: str = "all", interval: str = "15m", pair: Optional[str] = None):
+    """Detect Bid/Ask Iceberg absorption walls and CALL/PUT profit setups across all Indices and Crypto."""
+    return await asyncio.to_thread(scan_all_icebergs, feed, scope, interval, pair)
 
 # --- Kotak Neo Trade API & Whitelisted Relay Endpoints ---
 
