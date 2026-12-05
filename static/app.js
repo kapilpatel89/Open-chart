@@ -3609,6 +3609,10 @@ class OpenChartApp {
         if (priceEl) {
             priceEl.textContent = `${sym}${this.formatPrice(curPrice)}`;
         }
+        const symBadgePriceEl = document.getElementById('symbol-display-price');
+        if (symBadgePriceEl) {
+            symBadgePriceEl.textContent = `(${sym}${this.formatPrice(curPrice)})`;
+        }
 
         if (this.chart && this.chart.candles.length > 1 && (!chartClean || chartClean === clean)) {
             let chg = ((curPrice - this.chart.candles[0].open) / this.chart.candles[0].open) * 100;
@@ -5810,14 +5814,19 @@ class OpenChartApp {
                     </td>
                     <td class="text-center">
                         <div class="scanner-actions-cell">
-                            <button class="btn-open-chart btn-ice-chart" data-sym="${item.symbol}" data-mode="${item.market_type}">📈 Chart</button>
+                            <button class="btn-open-chart btn-ice-chart" data-sym="${item.symbol}" data-mode="${item.market_type}" title="View Chart & Iceberg Zones">📈 Chart</button>
+                            <button class="btn-open-chart btn-ice-limit"
+                                data-sym="${item.symbol}" data-mode="${item.market_type}" data-signal="${item.signal}"
+                                data-wall="${item.iceberg_price}" data-tp="${item.target}" data-sl="${item.stop_loss}"
+                                title="Place Limit Order directly AT this Iceberg Wall Price with TP & SL">📌 Wall</button>
                             <button class="btn-opt-quick-buy ${isCall ? 'buy-ce' : 'buy-pe'} btn-ice-trade"
                                 data-sym="${item.symbol}" data-mode="${item.market_type}" data-signal="${item.signal}"
                                 data-price="${item.entry}" data-tp="${item.target}" data-sl="${item.stop_loss}"
                                 data-contract="${item.option_rec ? item.option_rec.contract : ''}"
                                 data-optltp="${item.option_rec ? item.option_rec.ltp : 0}"
                                 data-opttp="${item.option_rec ? item.option_rec.tp : 0}"
-                                data-optsl="${item.option_rec ? item.option_rec.sl : 0}">
+                                data-optsl="${item.option_rec ? item.option_rec.sl : 0}"
+                                title="Execute Market ${isCall ? 'CALL / Buy' : 'PUT / Sell'} Order now with TP & SL">
                                 ⚡ ${isCall ? 'CALL' : 'PUT'}
                             </button>
                         </div>
@@ -5836,6 +5845,38 @@ class OpenChartApp {
                 this.currentPair = sym;
                 window.currentPair = sym;
                 await this.onMarketChange();
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            });
+        });
+
+        tbody.querySelectorAll('.btn-ice-limit').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const mMode = btn.dataset.mode || 'crypto';
+                if (mMode !== this.marketMode) {
+                    await this.setMarketMode(mMode);
+                }
+                const sym = btn.dataset.sym;
+                if (this.cleanSymbol(this.currentPair) !== this.cleanSymbol(sym)) {
+                    this.currentPair = sym;
+                    window.currentPair = sym;
+                    await this.onMarketChange();
+                }
+                const isCall = btn.dataset.signal === 'CALL';
+                const wallPrice = parseFloat(btn.dataset.wall || '0');
+                const tp = parseFloat(btn.dataset.tp || '0');
+                const sl = parseFloat(btn.dataset.sl || '0');
+                const qty = parseFloat(document.getElementById('cqt-qty')?.value) || (mMode === 'ind' ? 50 : 0.1);
+                await this.placeOrder({
+                    symbol: sym,
+                    side: isCall ? 'buy' : 'sell',
+                    order_type: 'limit',
+                    quantity: qty,
+                    price: wallPrice,
+                    take_profit: tp > 0 ? tp : null,
+                    stop_loss: sl > 0 ? sl : null,
+                    source: 'iceberg_wall_limit'
+                });
+                window.scrollTo({ top: 0, behavior: 'smooth' });
             });
         });
 
